@@ -46,7 +46,7 @@ def lmu_frame(elapsed=12.5, player=2, has_player=True, phase=5, realtime=True, l
 
 
 def f1_packet(frame=1, player=4, session=123, session_time=None, kind=6, fmt=2025):
-    size = {1: 753, 2: 1285, 3: 45, 6: 1352, 8: 1042}[kind]
+    size = {1: 753, 2: 1285, 3: 45, 6: 1352, 7: 1239, 8: 1042}[kind]
     data = bytearray(size)
     struct.pack_into("<HBBBBBQfIIBB", data, 0, fmt, 25, 1, 0, 1, kind,
                      session, frame / 60 if session_time is None else session_time, frame, frame, player, 255)

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import math
 import sys
 import time
+from raceflags import acc_flag, set_flag
 
 
 class Physics(C.LittleEndianStructure):
@@ -43,7 +44,7 @@ class Physics(C.LittleEndianStructure):
 
 
 class Graphics(C.LittleEndianStructure):
-    """ACC graphics prefix through setup-menu visibility, including legacy fields."""
+    """ACC graphics prefix through global flags, including legacy fields."""
     _pack_ = 4
     _fields_ = [
         ("packet_id", C.c_int32), ("status", C.c_int32), ("session", C.c_int32),
@@ -60,6 +61,17 @@ class Graphics(C.LittleEndianStructure):
         ("ideal_line", C.c_int32), ("pit_lane", C.c_int32), ("surface_grip", C.c_float),
         ("mandatory_pit", C.c_int32), ("wind_speed", C.c_float),
         ("wind_direction", C.c_float), ("setup_menu", C.c_int32),
+        ("displays_and_assists", C.c_int32 * 6), ("fuel_per_lap", C.c_float),
+        ("lights", C.c_int32 * 3), ("exhaust_temperature", C.c_float),
+        ("wipers_and_stints", C.c_int32 * 5), ("used_fuel", C.c_float),
+        ("delta_string", C.c_uint16 * 15), ("delta_time", C.c_int32),
+        ("estimated_string", C.c_uint16 * 15), ("estimated_time", C.c_int32),
+        ("delta_positive", C.c_int32), ("split", C.c_int32), ("valid_lap", C.c_int32),
+        ("fuel_laps", C.c_float), ("track_status", C.c_uint16 * 33),
+        ("missing_pits", C.c_int32), ("clock", C.c_float),
+        ("direction_lights", C.c_int32 * 2), ("global_yellow", C.c_int32),
+        ("sector_yellow", C.c_int32 * 3), ("global_white", C.c_int32),
+        ("global_green", C.c_int32), ("global_checkered", C.c_int32), ("global_red", C.c_int32),
     ]
 
 
@@ -139,6 +151,7 @@ class ACCReader:
         self.race_finished = False
         self.last_session = None
         self.completed_laps = 0
+        self.flag = self.flag_time = None
 
     def poll(self, now: float) -> Sample | None:
         if self.physics is None:
@@ -155,6 +168,7 @@ class ACCReader:
                 self.status = "WAITING FOR ACC"
                 return None
         graphics = Graphics.from_buffer_copy(self.graphics.read())
+        set_flag(self, acc_flag(graphics), now)
         state = graphics.status
         if state == 0 or graphics.session != self.last_session or graphics.completed_laps < self.completed_laps:
             self.race_finished = False
@@ -197,6 +211,7 @@ class ACCReader:
             if mapping:
                 mapping.close()
         self.physics = self.graphics = None
+        self.flag = self.flag_time = None
 
 
 class DemoReader:
@@ -205,9 +220,11 @@ class DemoReader:
     def __init__(self):
         self.start = time.monotonic()
         self.packet = 0
+        self.flag = self.flag_time = None
 
     def poll(self, now: float) -> Sample:
         t = now - self.start
+        set_flag(self, ("green", "yellow", "blue", "red", "checkered", None)[int(t // 4) % 6], now)
         phase = (t % 9) / 9
         throttle = clamp((phase - 0.54) * 10) if phase > 0.3 else 1.0
         brake = clamp(math.sin((phase - 0.32) / 0.23 * math.pi)) if 0.32 < phase < 0.55 else 0

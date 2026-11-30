@@ -14,6 +14,7 @@ import socket
 import struct
 
 from telemetry import ACCReader, ReadOnlyMapping, Sample, clamp
+from raceflags import ams_flag, lmu_flag, set_flag
 
 GAME_NAMES = {"acc": "ACC", "f125": "F1 25", "ams2": "Automobilista 2", "lmu": "Le Mans Ultimate"}
 
@@ -57,6 +58,7 @@ class SharedReader:
         self.last_update = 0.0
         self.next_connect = 0.0
         self.status = self.waiting
+        self.flag = self.flag_time = None
 
     @property
     def waiting(self):
@@ -97,6 +99,7 @@ class SharedReader:
         return None
 
     def close(self):
+        self.flag = self.flag_time = None
         if self.mapping:
             self.mapping.close()
             self.mapping = None
@@ -120,6 +123,7 @@ class AMS2Reader(SharedReader):
         return None
 
     def parse(self, data, now):
+        set_flag(self, None, now)
         version = struct.unpack_from("<I", data)[0]
         sequence = struct.unpack_from("<I", data, self.SEQUENCE)[0]
         if version != 14:
@@ -129,6 +133,7 @@ class AMS2Reader(SharedReader):
         viewed, count = struct.unpack_from("<ii", data, 20)
         self.status = {2: "LIVE", 3: "PAUSED", 4: "IN MENUS", 6: "REPLAY", 7: "REPLAY"}.get(state, "WAITING FOR SESSION")
         race_state = struct.unpack_from("<I", data, 16)[0]
+        set_flag(self, ams_flag(struct.unpack_from("<I", data, 6800)[0]), now)
         if self.status == "LIVE" and race_state in (3, 4, 5, 6):
             self.status = "SESSION ENDED"
         if self.status != "LIVE" or not 0 <= viewed < count <= 64:
@@ -218,6 +223,7 @@ class LMUReader(SharedReader):
             self.lock.release()
 
     def parse(self, data, now):
+        set_flag(self, None, now)
         count, player, has_player = struct.unpack_from("<BBB", data, self.TELEMETRY)
         if not has_player or not 0 <= player < count <= 104:
             self.status = "WAITING FOR SESSION"
@@ -233,13 +239,18 @@ class LMUReader(SharedReader):
         if phase in (7, 8):
             self.status = "SESSION ENDED"
         scoring_count = struct.unpack_from("<i", data, self.SCORING + 104)[0]
-        if 0 < scoring_count <= 104 and self.status == "LIVE":
+        finish, blue, yellow = 0, False, phase == 6
+        if 0 < scoring_count <= 104:
             for index in range(scoring_count):
                 scoring = self.SCORING + 560 + index * 584
                 if struct.unpack_from("<i", data, scoring)[0] == slot:
-                    if data[scoring + 103] in (1, 2, 3):
+                    finish = data[scoring + 103]
+                    blue = data[scoring + 504] == 6
+                    yellow = yellow or bool(data[scoring + 505])
+                    if finish in (1, 2, 3) and self.status == "LIVE":
                         self.status = "SESSION ENDED"
                     break
+        set_flag(self, lmu_flag(phase, finish, blue, yellow), now)
         if not math.isfinite(elapsed):
             self.status = "INVALID LMU TELEMETRY"
         if self.status != "LIVE":
@@ -273,7 +284,17 @@ class F125Reader:
         self.session_time = None
         self.paused = self.spectating = self.ended = False
         self.driver_status = self.result_status = None
+        self.flag = self.flag_time = None
+        self.fia_flag = None
+        self.fia_flag_time = self.last_packet_time = None
+        self.red_flag = self.checkered = False
         self.status = "WAITING FOR F1 25 UDP"
+
+    def update_flag(self, now):
+        fresh = self.last_packet_time is not None and now - self.last_packet_time <= 1.5
+        fia = self.fia_flag if self.fia_flag_time is not None and now - self.fia_flag_time <= 1.5 else None
+        flag = "red" if self.red_flag else "checkered" if self.checkered else fia
+        set_flag(self, flag if fresh else None, now)
 
     def activity_status(self):
         if self.ended or self.result_status in (3, 4, 5, 6, 7):
@@ -297,9 +318,9 @@ class F125Reader:
             return None
         if year != 25 or version != 1 or not math.isfinite(session_time):
             return None
-        if packet_type not in (1, 2, 3, 6, 8):
+        if packet_type not in (1, 2, 3, 6, 7, 8):
             return None
-        expected = {1: 753, 2: 1285, 3: 45, 6: 1352, 8: 1042}[packet_type]
+        expected = {1: 753, 2: 1285, 3: 45, 6: 1352, 7: 1239, 8: 1042}[packet_type]
         if len(data) != expected:
             return None
         if session != self.session:
@@ -307,12 +328,26 @@ class F125Reader:
             self.frame = self.session_time = None
             self.paused = self.spectating = self.ended = False
             self.driver_status = self.result_status = None
+            self.fia_flag = self.fia_flag_time = None
+            self.red_flag = self.checkered = False
+        self.last_packet_time = now
+        self.update_flag(now)
+        if packet_type == 7:
+            if player < 22:
+                value = struct.unpack_from("<b", data, 29 + player * 55 + 28)[0]
+                self.fia_flag = {1: "green", 2: "blue", 3: "yellow"}.get(value)
+                self.fia_flag_time = now
+                self.update_flag(now)
+            return None
         if packet_type == 1:
             self.paused, self.spectating = bool(data[29 + 14]), bool(data[29 + 15])
             return None
         if packet_type == 2:
             if player < 22:
                 self.driver_status, self.result_status = struct.unpack_from("<BB", data, 29 + player * 57 + 44)
+                if self.result_status == 3:
+                    self.checkered = True
+                self.update_flag(now)
                 state = self.activity_status()
                 if state:
                     self.status = state
@@ -329,8 +364,20 @@ class F125Reader:
                 self.ended = False
                 self.frame = self.session_time = None
                 self.driver_status = self.result_status = None
+                self.red_flag = self.checkered = False
+                self.fia_flag = self.fia_flag_time = None
+            elif event == b"RDFL":
+                self.red_flag = True
+            elif event == b"CHQF":
+                self.checkered = True
+            elif event == b"LGOT":
+                self.red_flag = False
+                self.fia_flag, self.fia_flag_time = "green", now
+            elif event == b"FLBK":
+                self.red_flag = self.checkered = False
             elif event == b"RTMT" and data[33] == player:
                 self.ended = True
+            self.update_flag(now)
             state = self.activity_status()
             if state:
                 self.status = state
@@ -383,6 +430,7 @@ class F125Reader:
             if sample:
                 latest = sample
         state = self.activity_status()
+        self.update_flag(now)
         if state:
             self.status = state
             return None
@@ -393,6 +441,7 @@ class F125Reader:
         return latest
 
     def close(self):
+        self.flag = self.flag_time = None
         if self.socket:
             self.socket.close()
             self.socket = None

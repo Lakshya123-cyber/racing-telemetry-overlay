@@ -21,6 +21,7 @@ from telemetry import DemoReader, Sample, clamp
 from games import GAME_NAMES, IdleReader, make_reader, setup_help
 from autodetect import GameDetector, choose_game
 from steering import SteeringRange
+from raceflags import FlagBanner
 from windows import Hotkeys, OverlayStack, set_click_through
 
 GREEN = QColor("#29e34f")
@@ -28,7 +29,8 @@ RED = QColor("#ff424b")
 AMBER = QColor("#f5bb54")
 WHITE = QColor("#e5eaf0")
 MUTED = QColor("#8994a1")
-WIDTH, HEIGHT = 690, 152
+WIDTH, HEIGHT = 690, 136
+GRAPH_TOP, GRAPH_HEIGHT = 25, 90
 
 
 def font(size, bold=False):
@@ -70,6 +72,7 @@ class Overlay(QWidget):
         self.recorder = Recorder()
         self.history = deque(maxlen=2400)
         self.sample = None
+        self.flag_banner = FlagBanner()
         self.locked = False
         self.drag_offset = None
         self.error = ""
@@ -231,6 +234,7 @@ class Overlay(QWidget):
             game, self.settings["udp_port"]) if game else IdleReader()
         self.history.clear()
         self.sample = None
+        self.flag_banner.reset()
         if game:
             self.game = game
             self.settings["game"] = game
@@ -338,6 +342,10 @@ class Overlay(QWidget):
             self.sample = None
         while self.history and now - self.history[0].timestamp > self.settings["history"]:
             self.history.popleft()
+        driving = (self.reader.status == "LIVE" and self.sample is not None
+                   and self.sample.status == "LIVE" and now - self.sample.timestamp <= .5)
+        self.flag_banner.update(getattr(self.reader, "flag", None), getattr(self.reader, "flag_time", None),
+                                self.reader.status, driving or self.demo, now)
         self.sync_visibility(now)
         self.update()
 
@@ -355,7 +363,7 @@ class Overlay(QWidget):
         interacting = self.isVisible() and (self.drag_offset is not None or self.menu.isVisible()
                                              or QApplication.activeModalWidget() is not None)
         visible = (self.demo or not self.settings["auto_hide"] or driving
-                   or now < self.preview_until or interacting)
+                   or self.flag_banner.notice_active(now) or now < self.preview_until or interacting)
         if visible and not self.isVisible():
             self.show()
         elif not visible and self.isVisible():
@@ -487,30 +495,59 @@ class Overlay(QWidget):
         p.setPen(QPen(QColor(128, 149, 169, 65), 1))
         p.drawRoundedRect(QRectF(.5, .5, WIDTH - 1, HEIGHT - 1), 12, 12)
         p.save()
-        p.translate(21, 124)
+        p.translate(23, HEIGHT / 2)
         p.rotate(-90)
-        label(p, 0, 0, 116, 17, "TELEMETRY", WHITE, 12, True)
+        label(p, -HEIGHT / 2, -9, HEIGHT, 18, "TELEMETRY", WHITE, 12, True,
+              Qt.AlignmentFlag.AlignCenter)
         p.restore()
         self.draw_graph(p)
         self.draw_bars(p)
         self.draw_wheel(p)
+        self.draw_flag(p)
         if self.error:
-            label(p, 44, 122, 500, 20, self.error, RED, 9)
+            label(p, 44, 118, 500, 12, self.error, RED, 9)
         else:
             if self.demo:
-                label(p, 44, 122, 80, 20, "DEMO", AMBER, 9, True)
+                label(p, 44, 118, 80, 12, "DEMO", AMBER, 9, True)
         if self.recorder.active and not self.error:
             if int(time.monotonic() * 2) % 2:
                 p.setBrush(RED)
                 p.setPen(Qt.PenStyle.NoPen)
-                p.drawEllipse(QPointF(160, 132), 3, 3)
+                p.drawEllipse(QPointF(160, 124), 3, 3)
             elapsed = int(time.monotonic() - self.recorder.started)
-            label(p, 170, 122, 128, 20,
+            label(p, 170, 118, 128, 12,
                   f"REC  {elapsed // 60:02}:{elapsed % 60:02}", RED, 10, True)
         p.end()
 
+    def draw_flag(self, p):
+        flag = self.flag_banner.flag
+        if flag is None:
+            return
+        # Match the reference: a thin strip above both the graph and input bars.
+        rect = QRectF(44, 7, 450, 10)
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 2, 2)
+        p.setClipPath(clip)
+        if flag == "checkered":
+            p.fillRect(rect, QColor("#f4f6f8"))
+            cell = rect.height() / 2
+            for row in range(2):
+                for column in range(math.ceil(rect.width() / cell)):
+                    if (row + column) % 2 == 0:
+                        p.fillRect(QRectF(rect.x() + column * cell, rect.y() + row * cell, cell, cell),
+                                   QColor("#10151c"))
+        else:
+            color = {"red": RED, "blue": QColor("#459fff"),
+                     "yellow": QColor("#ffdb3d"), "green": GREEN}[flag]
+            fill = QLinearGradient(0, rect.top(), 0, rect.bottom())
+            fill.setColorAt(0, color)
+            fill.setColorAt(1, color.darker(165))
+            p.fillRect(rect, fill)
+        p.restore()
+
     def draw_graph(self, p):
-        x, y, w, h = 44, 20, 350, 96
+        x, y, w, h = 44, GRAPH_TOP, 350, GRAPH_HEIGHT
         p.fillRect(QRectF(x, y, w, h), QColor(4, 8, 12, 62))
         for i in range(5):
             p.setPen(QPen(QColor(150, 167, 184, 36), 1))
@@ -556,7 +593,7 @@ class Overlay(QWidget):
 
     def draw_bars(self, p):
         for i, (key, color) in enumerate([("brake", RED), ("throttle", GREEN), ("ffb", AMBER)]):
-            x, y, w, h = 416 + i * 29, 20, 19, 96
+            x, y, w, h = 416 + i * 29, GRAPH_TOP, 19, GRAPH_HEIGHT
             raw = getattr(self.sample, key) if self.sample else 0
             available = raw is not None
             value = abs(raw) if available else 0
@@ -606,7 +643,7 @@ class Overlay(QWidget):
         p.setBrush(QColor("#151d28"))
         p.drawEllipse(QPointF(0, 0), 13, 13)
         p.restore()
-        label(p, 529, 119, 128, 17, f"{angle:+.0f}°" if self.sample else "—", WHITE, 12, True,
+        label(p, 529, 116, 128, 14, f"{angle:+.0f}°" if self.sample else "—", WHITE, 12, True,
               Qt.AlignmentFlag.AlignCenter)
 
     def closeEvent(self, event):

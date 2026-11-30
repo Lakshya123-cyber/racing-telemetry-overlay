@@ -14,6 +14,7 @@ See throttle, braking, steering, and available force feedback output while drivi
 
 - Scrolling throttle and brake traces with adjustable history from 3–30 seconds.
 - Live brake, throttle, and FFB bars, plus a rotating steering wheel and estimated angle.
+- A slim red, blue, yellow, green, or checkered flag strip above the graph and input bars.
 - Automatic game detection and switching through a single `start.vbs` launcher.
 - Automatic visibility during live driving, with hiding outside sessions and after reported race finishes.
 - Draggable, resizable, translucent window with saved position and appearance.
@@ -77,6 +78,8 @@ Changing sources clears the old graph and finishes any active recording. The ove
 Race-end detection uses ACC's player race chequered flag, AMS2's race result state, F1's player lap result/session-end data, and LMU's player finish/session state. Visibility follows the state exposed by each game's interface; these signals are not a universal green-light countdown detector.
 
 The app continues detecting games and reading telemetry while hidden, so it reappears automatically during the next live session. It preserves position, size, and click-through lock. Demo mode stays visible.
+
+Red and checkered notices can keep the overlay visible for up to three seconds when live driving transitions to a stopped or finished session. It then hides normally. Repeated flag updates do not keep extending that notice.
 
 For setup, double-click the tray icon or select **Show overlay (15s preview)**. The preview lasts 15 seconds and stays available while you drag or use the overlay menu. Disable **Only show while driving** in the menu to keep the overlay visible continuously. Both options are available from the system tray when the overlay is hidden.
 
@@ -174,8 +177,22 @@ Position, size, background opacity, graph duration, steering inversion, fallback
 | Middle bar | Throttle input |
 | Right, amber bar | Absolute FFB output, where available |
 | Steering wheel and angle | Estimated rotation based on normalized steering and the active rotation range |
+| Thin strip at the top | Current supported race flag; black-and-white squares indicate the checkered flag |
 
 The graph shows the most recent **8 seconds** by default. Change its duration in **Graph history**. FFB appears only as a bar, and clutch is omitted from both the display and new recordings.
+
+### Race flags
+
+The flag strip follows the selected game's telemetry and disappears when no supported flag is active or the data becomes stale. It adds no text labels or permanent empty bar. Red takes priority over checkered, blue, yellow, and green when multiple supported signals are present.
+
+| Game | Flag source |
+| --- | --- |
+| ACC | Player flag plus global red, yellow, green, and chequered signals |
+| F1 25 | Primary player's FIA status flags, red/checkered events, and player finish result |
+| AMS2 | Highest flag colour in shared memory |
+| LMU | Player blue/yellow/finish information and session phase; a stopped session supplies the red indication |
+
+Availability and scope follow the game's interface: some signals are global, others apply to the player. A global checkered signal may arrive before the player's own finish. Source changes, replays, and disconnected telemetry clear the displayed flag. Demo mode cycles through all five flag styles and a clear state, changing every four seconds.
 
 FFB is a game output signal, **not measured wheel torque in Nm**. A full bar indicates the signal reaching its normalized limit; it does not independently measure the physical wheelbase's torque or clipping behavior.
 
@@ -282,6 +299,7 @@ autodetect.py       Windows process detection and source selection
 games.py            F1 25, AMS2, and LMU adapters
 telemetry.py        Common sample model, ACC reader, and demo source
 steering.py         MOZA range synchronization and fallback selection
+raceflags.py        Flag normalization and brief session-transition notices
 storage.py          Preferences and CSV recording
 windows.py          Native hotkeys, click-through, and window ordering
 start.vbs           Console-free launcher

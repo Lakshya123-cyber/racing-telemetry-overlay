@@ -237,6 +237,49 @@ class OverlayTests(unittest.TestCase):
         self.window.set_auto_hide(True)
         self.assertFalse(self.window.isVisible())
 
+    def test_flag_strip_colors_checkerboard_and_clear_state(self):
+        self.window.tick()
+        self.window.flag_banner.flag = None
+        baseline = self.window.grab().toImage()
+        for flag, channel in (("red", "red"), ("blue", "blue"), ("green", "green")):
+            self.window.flag_banner.flag = flag
+            frame = self.window.grab().toImage()
+            color = frame.pixelColor(70, 11)
+            values = {"red": color.red(), "green": color.green(), "blue": color.blue()}
+            self.assertEqual(max(values, key=values.get), channel)
+            self.assertEqual(frame.pixelColor(70, 40), baseline.pixelColor(70, 40))
+        self.window.flag_banner.flag = "yellow"
+        color = self.window.grab().toImage().pixelColor(70, 11)
+        self.assertGreater(color.red(), color.blue())
+        self.assertGreater(color.green(), color.blue())
+        self.window.flag_banner.flag = "checkered"
+        frame = self.window.grab().toImage()
+        self.assertGreater(frame.pixelColor(52, 9).lightness() - frame.pixelColor(46, 9).lightness(), 100)
+        self.assertGreater(frame.pixelColor(46, 14).lightness() - frame.pixelColor(52, 14).lightness(), 100)
+
+    def test_checkered_strip_precedes_auto_hide_and_clears_on_game_switch(self):
+        self.window.settings["moza_sync"] = False
+        self.window.select_game("acc")
+        with patch("app.time.monotonic", return_value=100) as clock, \
+             patch.object(self.window.reader, "poll") as poll:
+            self.window.reader.status = "LIVE"
+            self.window.reader.flag, self.window.reader.flag_time = "green", 100
+            poll.return_value = Sample(100, 1, 0, 0, 0, 0, 0)
+            self.window.tick()
+            clock.return_value = 100.1
+            self.window.reader.status = "SESSION ENDED"
+            self.window.reader.flag, self.window.reader.flag_time = "checkered", 100.1
+            poll.return_value = None
+            self.window.tick()
+            self.assertTrue(self.window.isVisible())
+            self.assertEqual(self.window.flag_banner.flag, "checkered")
+            clock.return_value = 103.2
+            self.window.reader.flag_time = 103.2
+            self.window.tick()
+            self.assertFalse(self.window.isVisible())
+            self.window.select_game("ams2")
+            self.assertIsNone(self.window.flag_banner.flag)
+
 
 if __name__ == "__main__":
     unittest.main()
