@@ -16,9 +16,10 @@ from storage import Recorder, load_settings
 from telemetry import ReadOnlyMapping, Sample
 
 
-def ams_frame(sequence=2, state=2, version=14):
+def ams_frame(sequence=2, state=2, version=14, race_state=2):
     data = bytearray(7324)
     struct.pack_into("<III", data, 0, version, 100, state)
+    struct.pack_into("<I", data, 16, race_state)
     struct.pack_into("<ii", data, 20, 0, 1)
     struct.pack_into("<fff", data, 6428, .75, .25, -.4)
     struct.pack_into("<f", data, 6848, 50)
@@ -26,12 +27,15 @@ def ams_frame(sequence=2, state=2, version=14):
     return bytes(data)
 
 
-def lmu_frame(elapsed=12.5, player=2, has_player=True, phase=5, realtime=True, location=3):
+def lmu_frame(elapsed=12.5, player=2, has_player=True, phase=5, realtime=True, location=3, finish=0):
     data = bytearray(324824)
     struct.pack_into("<f", data, 68, -.8)
     data[96] = location
     data[1632 + 108] = phase
     data[1632 + 115] = realtime
+    struct.pack_into("<i", data, 1632 + 104, 1)
+    struct.pack_into("<i", data, 1632 + 560, 42)
+    data[1632 + 560 + 103] = finish
     struct.pack_into("<BBB", data, 128464, 3, player, has_player)
     base = 128468 + 1888 * min(player, 3)
     struct.pack_into("<i", data, base, 42)
@@ -42,16 +46,51 @@ def lmu_frame(elapsed=12.5, player=2, has_player=True, phase=5, realtime=True, l
 
 
 def f1_packet(frame=1, player=4, session=123, session_time=None, kind=6, fmt=2025):
-    size = {1: 753, 3: 45, 6: 1352}[kind]
+    size = {1: 753, 2: 1285, 3: 45, 6: 1352, 8: 1042}[kind]
     data = bytearray(size)
     struct.pack_into("<HBBBBBQfIIBB", data, 0, fmt, 25, 1, 0, 1, kind,
                      session, frame / 60 if session_time is None else session_time, frame, frame, player, 255)
     if kind == 6 and player < 22:
         struct.pack_into("<Hfff", data, 29 + 60 * player, 250, .8, -.5, .2)
+    if kind == 2 and player < 22:
+        struct.pack_into("<BB", data, 29 + 57 * player + 44, 4, 2)
     return data
 
 
 class AdapterTests(unittest.TestCase):
+    def test_ams_and_lmu_race_end_without_losing_telemetry_connection(self):
+        ams = AMS2Reader()
+        for state in (3, 4, 5, 6):
+            self.assertIsNone(ams.parse(ams_frame(race_state=state), 10)[1])
+            self.assertEqual(ams.status, "SESSION ENDED")
+        self.assertIsNotNone(ams.parse(ams_frame(), 11)[1])
+        lmu = LMUReader()
+        for options in ({"phase": 7}, {"phase": 8}, {"finish": 1}, {"finish": 2}, {"finish": 3}):
+            self.assertIsNone(lmu.parse(lmu_frame(**options), 10)[1])
+            self.assertEqual(lmu.status, "SESSION ENDED")
+        self.assertIsNotNone(lmu.parse(lmu_frame(), 11)[1])
+
+    def test_f1_player_finish_and_garage_then_new_session(self):
+        reader = F125Reader()
+        lap = f1_packet(kind=2)
+        reader.consume(lap, 10)
+        self.assertIsNotNone(reader.consume(f1_packet(), 10))
+        lap[29 + 57 * 4 + 45] = 3  # Primary player finished; other cars can still race.
+        reader.consume(lap, 10.1)
+        self.assertEqual(reader.status, "SESSION ENDED")
+        self.assertIsNone(reader.consume(f1_packet(frame=2), 10.1))
+        lap = f1_packet(kind=2, session=456)
+        lap[29 + 57 * 4 + 44] = 0
+        reader.consume(lap, 11)
+        self.assertEqual(reader.status, "IN GARAGE")
+        self.assertIsNone(reader.consume(f1_packet(frame=1, session=456), 11))
+        lap[29 + 57 * 4 + 44] = 4
+        reader.consume(lap, 12)
+        self.assertIsNotNone(reader.consume(f1_packet(frame=2, session=456), 12))
+        reader.consume(f1_packet(kind=8, session=456), 13)
+        self.assertIsNone(reader.consume(f1_packet(frame=3, session=456), 13))
+        self.assertEqual(reader.status, "SESSION ENDED")
+
     def test_ams_input_units_and_no_fake_ffb(self):
         reader = AMS2Reader()
         key, sample = reader.parse(ams_frame(), 10)

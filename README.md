@@ -15,6 +15,7 @@ See throttle, braking, steering, and available force feedback output while drivi
 - Scrolling throttle and brake traces with adjustable history from 3–30 seconds.
 - Live brake, throttle, and FFB bars, plus a rotating steering wheel and estimated angle.
 - Automatic game detection and switching through a single `start.vbs` launcher.
+- Automatic visibility during live driving, with hiding outside sessions and after reported race finishes.
 - Draggable, resizable, translucent window with saved position and appearance.
 - Click-through locking, global shortcuts, and system tray controls.
 - Automatic steering-range synchronization with MOZA Pit House.
@@ -51,7 +52,7 @@ Runtime dependencies are listed in [requirements.txt](requirements.txt): PySide6
 3. Configure your game's telemetry using [Game setup](#game-setup).
 4. Double-click **`start.vbs`**. The first launch creates `.venv` and installs dependencies in the background; allow time for installation.
 5. Open a supported game and enter a driving session. You can also start the overlay after the game is already running.
-6. Drag the overlay into position. Right-click for settings, or press **Ctrl+Alt+L** to lock it and let mouse input pass through to the game.
+6. When the overlay appears, drag it into position. Right-click for settings, or press **Ctrl+Alt+L** to lock it and let mouse input pass through to the game. To position it before driving, double-click its tray icon for a temporary preview.
 
 Use `start.vbs` for normal launches. It runs **`start.bat`** invisibly, so both files must stay in the project folder. Launching the batch file directly may briefly show a console. Startup errors are written to `launcher.log` beside the app.
 
@@ -68,6 +69,16 @@ The app checks for supported game processes once per second:
 Changing sources clears the old graph and finishes any active recording. The overlay's position and size stay the same.
 
 **Game → Automatic** is the default. Manual source choices remain available in the right-click menu for troubleshooting. A normal restart returns to automatic detection.
+
+### Automatic visibility
+
+**Only show while driving** is enabled by default. The app starts in the system tray and shows the overlay when fresh live driving telemetry arrives. It hides when the game reports a pause, menu, replay, garage, or race finish, and when telemetry stops. Practice and qualifying driving sessions are included; visibility is not restricted to competitive races and does not depend on vehicle speed.
+
+Race-end detection uses ACC's player race chequered flag, AMS2's race result state, F1's player lap result/session-end data, and LMU's player finish/session state. Visibility follows the state exposed by each game's interface; these signals are not a universal green-light countdown detector.
+
+The app continues detecting games and reading telemetry while hidden, so it reappears automatically during the next live session. It preserves position, size, and click-through lock. Demo mode stays visible.
+
+For setup, double-click the tray icon or select **Show overlay (15s preview)**. The preview lasts 15 seconds and stays available while you drag or use the overlay menu. Disable **Only show while driving** in the menu to keep the overlay visible continuously. Both options are available from the system tray when the overlay is hidden.
 
 ### Launch from PowerShell
 
@@ -147,7 +158,7 @@ The player vehicle index comes from the game. Telemetry is copied under the SDK'
 | Lock/unlock and toggle click-through | **Ctrl+Alt+L** |
 | Start/stop CSV recording | **Ctrl+Alt+R** |
 | Quit | **Ctrl+Alt+Q** |
-| Show and unlock the overlay | Double-click the tray icon, or choose **Show overlay** |
+| Show and unlock a temporary setup preview | Double-click the tray icon, or choose **Show overlay (15s preview)** |
 
 The overlay starts unlocked each time. While locked, use the global shortcut or tray icon to unlock it.
 
@@ -236,7 +247,8 @@ The window title changes with the selected game, so you may need to reselect it 
 
 | Symptom | What to check |
 | --- | --- |
-| Nothing opens after `start.vbs` | Read `launcher.log`. Check `py -3 --version`, internet access for dependency installation, and folder write permissions. Use the PowerShell launch instructions to see errors directly. |
+| No overlay before driving | Expected with **Only show while driving** enabled. Check the tray icon and double-click it for a temporary preview. |
+| No tray icon or startup fails | Read `launcher.log`. Check `py -3 --version`, internet access for dependency installation, and folder write permissions. Use the PowerShell launch instructions to see errors directly. |
 | Windows Script Host is unavailable | Launch with Python using the [PowerShell instructions](#launch-from-powershell). |
 | **WAITING FOR GAME** | Start a supported game and allow a second for detection. Manual **Game** selection can help isolate detection issues. |
 | **WAITING FOR SESSION** or no moving inputs | Enter a driving session and check the telemetry setup above. Menu screens may not provide live physics data. |

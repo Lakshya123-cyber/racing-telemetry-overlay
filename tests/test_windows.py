@@ -4,6 +4,7 @@ from ctypes import wintypes as W
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 
 from PySide6.QtTest import QTest
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 from app import Overlay
 from windows import Hotkeys
+from telemetry import Sample
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows native API")
@@ -52,6 +54,39 @@ class WindowsIntegrationTests(unittest.TestCase):
                 self.assertEqual(get_style(int(window.winId()), -20) & 0x08000020, 0x08000020)
                 window.toggle_lock()
                 self.assertFalse(get_style(int(window.winId()), -20) & 0x08000020)
+            finally:
+                window.close()
+
+    def test_auto_hide_and_restore_preserve_lock_position_and_focus(self):
+        with tempfile.TemporaryDirectory() as directory:
+            window = Overlay(demo=True, settings_path=Path(directory) / "settings.json")
+            try:
+                window.show()
+                window.timer.stop()
+                self.app.processEvents()
+                window.toggle_lock()
+                self.assertTrue(window.locked)
+                position = window.pos()
+                api = C.WinDLL("user32")
+                api.GetForegroundWindow.restype = W.HWND
+                foreground = api.GetForegroundWindow()
+                window.demo = False
+                window.reader.status = "SESSION ENDED"
+                window.sample = None
+                window.sync_visibility(time.monotonic())
+                self.assertFalse(window.isVisible())
+                now = time.monotonic()
+                window.reader.status = "LIVE"
+                window.sample = Sample(now, 1, 0, 0, 0, 0, 0)
+                window.sync_visibility(now)
+                self.app.processEvents()
+                self.assertTrue(window.isVisible())
+                self.assertEqual(window.pos(), position)
+                self.assertEqual(api.GetForegroundWindow(), foreground)
+                get_style = api.GetWindowLongPtrW if C.sizeof(C.c_void_p) == 8 else api.GetWindowLongW
+                get_style.argtypes = [W.HWND, C.c_int]
+                get_style.restype = C.c_ssize_t
+                self.assertEqual(get_style(int(window.winId()), -20) & 0x08000020, 0x08000020)
             finally:
                 window.close()
 

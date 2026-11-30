@@ -12,7 +12,7 @@ from unittest.mock import patch
 import uuid
 
 from storage import DEFAULTS, Recorder, load_settings, save_settings
-from telemetry import ACCReader, Physics, ReadOnlyMapping, Sample, decode
+from telemetry import ACCReader, Graphics, Physics, ReadOnlyMapping, Sample, decode
 
 
 def packet(number=1, throttle=.8, brake=.4, clutch=.2, steer=-.5, ffb=-.7):
@@ -21,6 +21,15 @@ def packet(number=1, throttle=.8, brake=.4, clutch=.2, steer=-.5, ffb=-.7):
                                ("f", 24, steer), ("f", 28, 150), ("f", 308, ffb),
                                ("f", 364, clutch)]:
         struct.pack_into("<" + fmt, data, offset, value)
+    return data
+
+
+def graphics_packet(number=1, state=2, session=0, flag=0, setup=0, laps=0):
+    data = bytearray(1260)
+    struct.pack_into("<iii", data, 0, number, state, session)
+    struct.pack_into("<i", data, 132, laps)
+    struct.pack_into("<i", data, 1224, flag)
+    struct.pack_into("<i", data, 1256, setup)
     return data
 
 
@@ -82,17 +91,17 @@ class NativeMappingTests(unittest.TestCase):
 
     def test_live_pause_replay_stale_and_reconnect(self):
         physics = self.make_page("physics", packet())
-        graphics = self.make_page("graphics", struct.pack("<iii", 1, 2, 0))
+        graphics = self.make_page("graphics", graphics_packet())
         self.assertAlmostEqual(self.reader.poll(10).throttle, .8)
         self.assertIsNone(self.reader.poll(10.1))  # No duplicate packet.
-        C.memmove(graphics, struct.pack("<iii", 2, 3, 0), 12)
+        C.memmove(graphics, bytes(graphics_packet(2, 3)), 1260)
         self.assertIsNone(self.reader.poll(10.2))
         self.assertEqual(self.reader.status, "PAUSED")
-        C.memmove(graphics, struct.pack("<iii", 3, 1, 0), 12)
+        C.memmove(graphics, bytes(graphics_packet(3, 1)), 1260)
         C.memmove(physics, bytes(packet(2)), 368)
         self.assertIsNone(self.reader.poll(10.3))
         self.assertEqual(self.reader.status, "REPLAY")
-        C.memmove(graphics, struct.pack("<iii", 4, 2, 0), 12)
+        C.memmove(graphics, bytes(graphics_packet(4, 2)), 1260)
         C.memmove(physics, bytes(packet(3)), 368)
         self.assertIsNotNone(self.reader.poll(10.4))
         self.assertIsNone(self.reader.poll(11))
@@ -101,6 +110,22 @@ class NativeMappingTests(unittest.TestCase):
         self.assertIsNone(self.reader.physics)
         C.memmove(physics, bytes(packet(4)), 368)
         self.assertEqual(self.reader.poll(14).packet_id, 4)
+
+    def test_acc_setup_and_race_finish_while_physics_keeps_updating(self):
+        self.assertEqual(C.sizeof(Graphics), 1260)
+        self.assertEqual(Graphics.flag.offset, 1224)
+        self.assertEqual(Graphics.setup_menu.offset, 1256)
+        physics = self.make_page("physics", packet())
+        graphics = self.make_page("graphics", graphics_packet(session=2, setup=1))
+        self.assertIsNone(self.reader.poll(10))
+        self.assertEqual(self.reader.status, "IN MENUS")
+        for number, flag, laps, expected in ((2, 7, 0, "LIVE"), (3, 5, 5, "SESSION ENDED"),
+                                             (4, 0, 5, "SESSION ENDED"), (5, 7, 0, "LIVE")):
+            C.memmove(physics, bytes(packet(number)), 368)
+            C.memmove(graphics, bytes(graphics_packet(number, session=2, flag=flag, laps=laps)), 1260)
+            sample = self.reader.poll(10 + number / 10)
+            self.assertEqual(self.reader.status, expected)
+            self.assertEqual(sample is not None, expected == "LIVE")
 
 
 class StorageTests(unittest.TestCase):

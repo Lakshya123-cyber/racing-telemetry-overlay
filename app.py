@@ -74,6 +74,7 @@ class Overlay(QWidget):
         self.drag_offset = None
         self.error = ""
         self.closing = False
+        self.preview_until = 0.0
         self.restoring_position = True
         self.position_timer = QTimer(self)
         self.position_timer.setSingleShot(True)
@@ -141,7 +142,11 @@ class Overlay(QWidget):
         self.record_action = self.menu.addAction(
             "Record CSV    Ctrl+Alt+R", self.toggle_record)
         self.record_action.setCheckable(True)
-        self.menu.addAction("Show overlay", self.reveal)
+        self.menu.addAction("Show overlay (15s preview)", self.reveal)
+        self.auto_hide_action = self.menu.addAction("Only show while driving")
+        self.auto_hide_action.setCheckable(True)
+        self.auto_hide_action.setChecked(self.settings["auto_hide"])
+        self.auto_hide_action.toggled.connect(self.set_auto_hide)
         self.menu.addSeparator()
         game_menu = self.menu.addMenu("Game")
         for key, title in {"auto": "Automatic (detect running game)", **GAME_NAMES}.items():
@@ -234,6 +239,7 @@ class Overlay(QWidget):
         self.setWindowTitle(self.caption())
         self.tray.setToolTip(self.caption() + " • right-click for controls")
         self.persist()
+        self.sync_visibility(time.monotonic())
         self.update()
 
     def game_help(self):
@@ -332,7 +338,28 @@ class Overlay(QWidget):
             self.sample = None
         while self.history and now - self.history[0].timestamp > self.settings["history"]:
             self.history.popleft()
+        self.sync_visibility(now)
         self.update()
+
+    def set_auto_hide(self, enabled):
+        self.settings["auto_hide"] = enabled
+        self.preview_until = 0.0
+        self.persist()
+        self.sync_visibility(time.monotonic())
+
+    def sync_visibility(self, now):
+        driving = (self.reader.status == "LIVE" and self.sample is not None
+                   and self.sample.status == "LIVE" and now - self.sample.timestamp <= .5)
+        if driving:
+            self.preview_until = 0.0
+        interacting = self.isVisible() and (self.drag_offset is not None or self.menu.isVisible()
+                                             or QApplication.activeModalWidget() is not None)
+        visible = (self.demo or not self.settings["auto_hide"] or driving
+                   or now < self.preview_until or interacting)
+        if visible and not self.isVisible():
+            self.show()
+        elif not visible and self.isVisible():
+            self.hide()
 
     def recording_error(self, exc):
         try:
@@ -374,9 +401,12 @@ class Overlay(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self.locked and QApplication.platformName() == "windows":
+            set_click_through(int(self.winId()), True)
         self.window_stack.refresh()
 
     def reveal(self):
+        self.preview_until = time.monotonic() + 15
         self.show()
         if self.locked:
             self.toggle_lock()
@@ -404,6 +434,8 @@ class Overlay(QWidget):
                                 "Use borderless or windowed mode. The app detects your running game automatically.\n"
                                 "See Game telemetry setup for required in-game settings.\n"
                                 "The tray icon also provides controls while locked.\n\n"
+                                "The overlay hides outside live driving and after a reported race finish.\n"
+                                "Use the tray's Show overlay for a 15-second setup preview, or disable Only show while driving.\n\n"
                                 "Steering range follows MOZA Pit House automatically while a game is detected.\n"
                                 "Keep Pit House running. Per-game fallback rotation is used if it cannot reply.\n"
                                 "The active range and source are shown in the right-click menu. Degrees are estimated.\n"
@@ -610,7 +642,9 @@ def main():
     app.setApplicationName("Racing Telemetry Overlay")
     app.setQuitOnLastWindowClosed(False)
     window = Overlay(demo=args.demo, game=args.game)
-    window.show()
+    if args.screenshot:
+        window.preview_until = time.monotonic() + 15
+    window.sync_visibility(time.monotonic())
     if args.screenshot:
         def screenshot():
             now = time.monotonic()

@@ -203,6 +203,40 @@ class OverlayTests(unittest.TestCase):
             self.window.update_rotation_label()
             self.assertIn("320° (MOZA Pit House)", self.window.rotation_action.text())
 
+    def test_auto_visibility_follows_live_session_pause_finish_and_restart(self):
+        self.window.settings["moza_sync"] = False
+        self.window.select_game("acc")
+        self.assertFalse(self.window.isVisible())
+        position = self.window.pos()
+        # A stopped car still counts as driving; visibility is not speed-based.
+        with patch("app.time.monotonic", return_value=100) as clock, \
+             patch.object(self.window.reader, "poll") as poll:
+            for now, state, live, visible in ((100, "LIVE", True, True), (100.1, "LIVE", False, True),
+                                               (100.7, "LIVE", False, False), (101, "LIVE", True, True),
+                                               (102, "PAUSED", False, False), (103, "LIVE", True, True),
+                                               (104, "SESSION ENDED", False, False), (105, "LIVE", True, True)):
+                clock.return_value = now
+                self.window.reader.status = state
+                poll.return_value = Sample(now, 1, 0, 0, 0, 0, 0, speed=0) if live else None
+                self.window.tick()
+                self.assertEqual(self.window.isVisible(), visible, (now, state))
+                self.assertEqual(self.window.pos(), position)
+
+    def test_hidden_overlay_has_temporary_tray_preview_and_persistent_override(self):
+        self.window.settings["moza_sync"] = False
+        self.window.select_game("acc")
+        with patch("app.time.monotonic", return_value=100):
+            self.window.reveal()
+        self.window.sync_visibility(114)
+        self.assertTrue(self.window.isVisible())
+        self.window.sync_visibility(116)
+        self.assertFalse(self.window.isVisible())
+        self.window.set_auto_hide(False)
+        self.assertTrue(self.window.isVisible())
+        self.assertFalse(json.loads(self.window.settings_path.read_text())["auto_hide"])
+        self.window.set_auto_hide(True)
+        self.assertFalse(self.window.isVisible())
+
 
 if __name__ == "__main__":
     unittest.main()

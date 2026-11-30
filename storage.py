@@ -13,7 +13,7 @@ from telemetry import Sample
 ROOT = Path(__file__).resolve().parent
 DEFAULTS = {"x": 80, "y": 80, "scale": 1.0, "history": 8,
             "rotation": 900, "opacity": 0.88, "invert_steering": False,
-            "game": "acc", "udp_port": 20777, "moza_sync": True,
+            "game": "acc", "udp_port": 20777, "moza_sync": True, "auto_hide": True,
             "rotation_by_game": {}}
 
 
@@ -33,7 +33,7 @@ def load_settings(path: Path = ROOT / "settings.json") -> dict:
                     settings[name] = value
             except (KeyError, TypeError, ValueError, OverflowError):
                 pass
-        for name in ("invert_steering", "moza_sync"):
+        for name in ("invert_steering", "moza_sync", "auto_hide"):
             if isinstance(raw.get(name), bool):
                 settings[name] = raw[name]
         if raw.get("game") in ("acc", "f125", "ams2", "lmu"):

@@ -128,6 +128,9 @@ class AMS2Reader(SharedReader):
         state = struct.unpack_from("<I", data, 8)[0]
         viewed, count = struct.unpack_from("<ii", data, 20)
         self.status = {2: "LIVE", 3: "PAUSED", 4: "IN MENUS", 6: "REPLAY", 7: "REPLAY"}.get(state, "WAITING FOR SESSION")
+        race_state = struct.unpack_from("<I", data, 16)[0]
+        if self.status == "LIVE" and race_state in (3, 4, 5, 6):
+            self.status = "SESSION ENDED"
         if self.status != "LIVE" or not 0 <= viewed < count <= 64:
             if self.status == "LIVE":
                 self.status = "WAITING FOR SESSION"
@@ -227,6 +230,16 @@ class LMUReader(SharedReader):
         realtime = data[self.SCORING + 115]
         location = data[72 + 24]
         self.status = "PAUSED" if phase == 9 else "LIVE" if realtime and location == 3 else "REPLAY / MONITOR"
+        if phase in (7, 8):
+            self.status = "SESSION ENDED"
+        scoring_count = struct.unpack_from("<i", data, self.SCORING + 104)[0]
+        if 0 < scoring_count <= 104 and self.status == "LIVE":
+            for index in range(scoring_count):
+                scoring = self.SCORING + 560 + index * 584
+                if struct.unpack_from("<i", data, scoring)[0] == slot:
+                    if data[scoring + 103] in (1, 2, 3):
+                        self.status = "SESSION ENDED"
+                    break
         if not math.isfinite(elapsed):
             self.status = "INVALID LMU TELEMETRY"
         if self.status != "LIVE":
@@ -259,7 +272,21 @@ class F125Reader:
         self.frame = None
         self.session_time = None
         self.paused = self.spectating = self.ended = False
+        self.driver_status = self.result_status = None
         self.status = "WAITING FOR F1 25 UDP"
+
+    def activity_status(self):
+        if self.ended or self.result_status in (3, 4, 5, 6, 7):
+            return "SESSION ENDED"
+        if self.paused:
+            return "PAUSED"
+        if self.spectating:
+            return "SPECTATING"
+        if self.driver_status == 0:
+            return "IN GARAGE"
+        if self.result_status in (0, 1):
+            return "WAITING FOR SESSION"
+        return None
 
     def consume(self, data, now):
         if len(data) < self.HEADER.size:
@@ -270,17 +297,29 @@ class F125Reader:
             return None
         if year != 25 or version != 1 or not math.isfinite(session_time):
             return None
-        if packet_type not in (1, 3, 6):
+        if packet_type not in (1, 2, 3, 6, 8):
             return None
-        expected = {1: 753, 3: 45, 6: 1352}[packet_type]
+        expected = {1: 753, 2: 1285, 3: 45, 6: 1352, 8: 1042}[packet_type]
         if len(data) != expected:
             return None
         if session != self.session:
             self.session = session
             self.frame = self.session_time = None
             self.paused = self.spectating = self.ended = False
+            self.driver_status = self.result_status = None
         if packet_type == 1:
             self.paused, self.spectating = bool(data[29 + 14]), bool(data[29 + 15])
+            return None
+        if packet_type == 2:
+            if player < 22:
+                self.driver_status, self.result_status = struct.unpack_from("<BB", data, 29 + player * 57 + 44)
+                state = self.activity_status()
+                if state:
+                    self.status = state
+            return None
+        if packet_type == 8:
+            self.ended = True
+            self.status = "SESSION ENDED"
             return None
         if packet_type == 3:
             event = data[29:33]
@@ -289,8 +328,14 @@ class F125Reader:
             elif event == b"SSTA":
                 self.ended = False
                 self.frame = self.session_time = None
+                self.driver_status = self.result_status = None
+            elif event == b"RTMT" and data[33] == player:
+                self.ended = True
+            state = self.activity_status()
+            if state:
+                self.status = state
             return None
-        if not 0 <= player < 22 or self.paused or self.spectating or self.ended:
+        if not 0 <= player < 22 or self.activity_status():
             return None
         if self.frame is not None:
             delta = (overall - self.frame) & 0xffffffff
@@ -337,8 +382,9 @@ class F125Reader:
                 latest = None
             if sample:
                 latest = sample
-        if self.paused or self.spectating or self.ended:
-            self.status = "PAUSED" if self.paused else "SPECTATING" if self.spectating else "WAITING FOR SESSION"
+        state = self.activity_status()
+        if state:
+            self.status = state
             return None
         if now - self.last_update > 2 and self.status in ("LIVE", "NO NEW TELEMETRY"):
             self.status = "WAITING FOR F1 25 UDP"

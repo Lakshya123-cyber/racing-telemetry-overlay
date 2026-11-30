@@ -42,6 +42,27 @@ class Physics(C.LittleEndianStructure):
     ]
 
 
+class Graphics(C.LittleEndianStructure):
+    """ACC graphics prefix through setup-menu visibility, including legacy fields."""
+    _pack_ = 4
+    _fields_ = [
+        ("packet_id", C.c_int32), ("status", C.c_int32), ("session", C.c_int32),
+        ("times", (C.c_uint16 * 15) * 4),
+        ("completed_laps", C.c_int32), ("position", C.c_int32),
+        ("current_time", C.c_int32), ("last_time", C.c_int32), ("best_time", C.c_int32),
+        ("session_left", C.c_float), ("distance", C.c_float),
+        ("in_pit", C.c_int32), ("sector", C.c_int32), ("last_sector", C.c_int32),
+        ("laps", C.c_int32), ("tyre_compound", C.c_uint16 * 33),
+        ("replay_multiplier", C.c_float), ("normalized_position", C.c_float),
+        ("active_cars", C.c_int32), ("coordinates", C.c_float * 180),
+        ("car_ids", C.c_int32 * 60), ("player_id", C.c_int32),
+        ("penalty_time", C.c_float), ("flag", C.c_int32), ("penalty", C.c_int32),
+        ("ideal_line", C.c_int32), ("pit_lane", C.c_int32), ("surface_grip", C.c_float),
+        ("mandatory_pit", C.c_int32), ("wind_speed", C.c_float),
+        ("wind_direction", C.c_float), ("setup_menu", C.c_int32),
+    ]
+
+
 def clamp(value: float, low: float = 0, high: float = 1) -> float:
     return max(low, min(high, value)) if math.isfinite(value) else 0.0
 
@@ -115,6 +136,9 @@ class ACCReader:
         self.last_update = 0.0
         self.next_connect = 0.0
         self.status = "WAITING FOR ACC"
+        self.race_finished = False
+        self.last_session = None
+        self.completed_laps = 0
 
     def poll(self, now: float) -> Sample | None:
         if self.physics is None:
@@ -123,16 +147,27 @@ class ACCReader:
             self.next_connect = now + 1
             try:
                 self.physics = ReadOnlyMapping("Local\\acpmf_physics", C.sizeof(Physics))
-                self.graphics = ReadOnlyMapping("Local\\acpmf_graphics", 12)
+                self.graphics = ReadOnlyMapping("Local\\acpmf_graphics", C.sizeof(Graphics))
                 self.last_update = now
                 self.last_packet = None
             except OSError:
                 self.close()
                 self.status = "WAITING FOR ACC"
                 return None
-        graphics = self.graphics.read()
-        state = int.from_bytes(graphics[4:8], "little", signed=True)
+        graphics = Graphics.from_buffer_copy(self.graphics.read())
+        state = graphics.status
+        if state == 0 or graphics.session != self.last_session or graphics.completed_laps < self.completed_laps:
+            self.race_finished = False
+        self.last_session = graphics.session
+        self.completed_laps = graphics.completed_laps
+        if graphics.session == 2 and graphics.flag == 5:
+            self.race_finished = True
         self.status = {0: "WAITING FOR SESSION", 1: "REPLAY", 2: "LIVE", 3: "PAUSED"}.get(state, "WAITING FOR SESSION")
+        if self.status == "LIVE":
+            if graphics.setup_menu:
+                self.status = "IN MENUS"
+            elif self.race_finished:
+                self.status = "SESSION ENDED"  # Player's race chequered flag.
         # A writer may update while copying. Retry if its sequence changes.
         data = None
         for _ in range(3):
