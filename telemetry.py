@@ -1,0 +1,187 @@
+"""Read ACC's Windows shared memory without creating phantom game mappings.
+
+Layout reference: ACCSharedMemoryDocumentationV1.8.12, physics prefix through
+clutch (4-byte packing). No game process access, injection, or UDP setup.
+"""
+from __future__ import annotations
+
+import ctypes as C
+from ctypes import wintypes as W
+from dataclasses import dataclass
+import math
+import sys
+import time
+
+
+class Physics(C.LittleEndianStructure):
+    _pack_ = 4
+    _fields_ = [
+        ("packet_id", C.c_int32), ("gas", C.c_float), ("brake", C.c_float),
+        ("fuel", C.c_float), ("gear", C.c_int32), ("rpm", C.c_int32),
+        ("steer", C.c_float), ("speed", C.c_float),
+        ("velocity", C.c_float * 3), ("acc_g", C.c_float * 3),
+        ("wheel_slip", C.c_float * 4), ("wheel_load", C.c_float * 4),
+        ("wheel_pressure", C.c_float * 4), ("wheel_angular_speed", C.c_float * 4),
+        ("tyre_wear", C.c_float * 4), ("tyre_dirty", C.c_float * 4),
+        ("tyre_core_temp", C.c_float * 4), ("camber", C.c_float * 4),
+        ("suspension", C.c_float * 4), ("drs", C.c_float), ("tc", C.c_float),
+        ("heading", C.c_float), ("pitch", C.c_float), ("roll", C.c_float),
+        ("cg_height", C.c_float), ("damage", C.c_float * 5),
+        ("tyres_out", C.c_int32), ("pit_limiter", C.c_int32),
+        ("abs", C.c_float), ("kers_charge", C.c_float), ("kers_input", C.c_float),
+        ("auto_shifter", C.c_int32), ("ride_height", C.c_float * 2),
+        ("turbo", C.c_float), ("ballast", C.c_float), ("air_density", C.c_float),
+        ("air_temp", C.c_float), ("road_temp", C.c_float),
+        ("angular_velocity", C.c_float * 3), ("final_ff", C.c_float),
+        ("performance", C.c_float), ("engine_brake", C.c_int32),
+        ("ers_recovery", C.c_int32), ("ers_power", C.c_int32),
+        ("ers_heat", C.c_int32), ("ers_charging", C.c_int32),
+        ("kers_kj", C.c_float), ("drs_available", C.c_int32),
+        ("drs_enabled", C.c_int32), ("brake_temp", C.c_float * 4),
+        ("clutch", C.c_float),
+    ]
+
+
+def clamp(value: float, low: float = 0, high: float = 1) -> float:
+    return max(low, min(high, value)) if math.isfinite(value) else 0.0
+
+
+@dataclass(frozen=True)
+class Sample:
+    timestamp: float
+    packet_id: int
+    throttle: float
+    brake: float
+    clutch: float
+    ffb: float | None
+    steering: float
+    speed: float = 0.0
+    status: str = "LIVE"
+    game: str = "acc"
+
+    def degrees(self, rotation: int) -> float:
+        return self.steering * rotation / 2
+
+
+def decode(data: bytes, timestamp: float, status: str = "LIVE") -> Sample:
+    p = Physics.from_buffer_copy(data)
+    return Sample(timestamp, p.packet_id, clamp(p.gas), clamp(p.brake),
+                  clamp(p.clutch), clamp(p.final_ff, -1, 1),
+                  clamp(p.steer, -1, 1), clamp(p.speed, 0, 1000), status)
+
+
+class ReadOnlyMapping:
+    def __init__(self, name: str, size: int, *, writable=False):
+        self.handle = None
+        self.address = None
+        self.size = size
+        if sys.platform != "win32":
+            raise OSError("Shared memory requires Windows")
+        self.api = C.WinDLL("kernel32", use_last_error=True)
+        self.api.OpenFileMappingW.argtypes = [W.DWORD, W.BOOL, W.LPCWSTR]
+        self.api.OpenFileMappingW.restype = W.HANDLE
+        self.api.MapViewOfFile.argtypes = [W.HANDLE, W.DWORD, W.DWORD, W.DWORD, C.c_size_t]
+        self.api.MapViewOfFile.restype = C.c_void_p
+        self.api.UnmapViewOfFile.argtypes = [C.c_void_p]
+        self.api.UnmapViewOfFile.restype = W.BOOL
+        self.api.CloseHandle.argtypes = [W.HANDLE]
+        self.api.CloseHandle.restype = W.BOOL
+        access = 6 if writable else 4  # Read/write is used only for LMU's lock page.
+        self.handle = self.api.OpenFileMappingW(access, False, name)
+        if not self.handle:
+            raise C.WinError(C.get_last_error())
+        self.address = self.api.MapViewOfFile(self.handle, access, 0, 0, size)
+        if not self.address:
+            error = C.get_last_error()
+            self.close()
+            raise C.WinError(error)
+
+    def read(self) -> bytes:
+        return C.string_at(self.address, self.size)
+
+    def close(self):
+        if self.address:
+            self.api.UnmapViewOfFile(self.address)
+            self.address = None
+        if self.handle:
+            self.api.CloseHandle(self.handle)
+            self.handle = None
+
+
+class ACCReader:
+    def __init__(self):
+        self.physics = self.graphics = None
+        self.last_packet = None
+        self.last_update = 0.0
+        self.next_connect = 0.0
+        self.status = "WAITING FOR ACC"
+
+    def poll(self, now: float) -> Sample | None:
+        if self.physics is None:
+            if now < self.next_connect:
+                return None
+            self.next_connect = now + 1
+            try:
+                self.physics = ReadOnlyMapping("Local\\acpmf_physics", C.sizeof(Physics))
+                self.graphics = ReadOnlyMapping("Local\\acpmf_graphics", 12)
+                self.last_update = now
+                self.last_packet = None
+            except OSError:
+                self.close()
+                self.status = "WAITING FOR ACC"
+                return None
+        graphics = self.graphics.read()
+        state = int.from_bytes(graphics[4:8], "little", signed=True)
+        self.status = {0: "WAITING FOR SESSION", 1: "REPLAY", 2: "LIVE", 3: "PAUSED"}.get(state, "WAITING FOR SESSION")
+        # A writer may update while copying. Retry if its sequence changes.
+        data = None
+        for _ in range(3):
+            candidate = self.physics.read()
+            if candidate[:4] == self.physics.read()[:4]:
+                data = candidate
+                break
+        if data is None:
+            return None
+        packet = int.from_bytes(data[:4], "little", signed=True)
+        changed = packet != self.last_packet
+        if changed:
+            self.last_packet = packet
+            self.last_update = now
+        if now - self.last_update > 2:
+            self.close()  # Release old pages so a restarted game can be discovered.
+            self.status = "WAITING FOR ACC"
+            return None
+        if self.status != "LIVE" or not changed:
+            if self.status == "LIVE" and now - self.last_update > 0.5:
+                self.status = "NO NEW TELEMETRY"
+            return None
+        return decode(data, now)
+
+    def close(self):
+        for mapping in (self.physics, self.graphics):
+            if mapping:
+                mapping.close()
+        self.physics = self.graphics = None
+
+
+class DemoReader:
+    status = "DEMO"
+
+    def __init__(self):
+        self.start = time.monotonic()
+        self.packet = 0
+
+    def poll(self, now: float) -> Sample:
+        t = now - self.start
+        phase = (t % 9) / 9
+        throttle = clamp((phase - 0.54) * 10) if phase > 0.3 else 1.0
+        brake = clamp(math.sin((phase - 0.32) / 0.23 * math.pi)) if 0.32 < phase < 0.55 else 0
+        steer = 0.55 * math.sin(t * 0.8) * (0.25 + brake * 0.75)
+        self.packet += 1
+        return Sample(now, self.packet, throttle, brake,
+                      0.7 * max(0, 1 - abs(phase - 0.57) * 40),
+                      clamp(steer * 1.3 + math.sin(t * 38) * 0.06, -1, 1),
+                      steer, 150 + 65 * math.sin(t * 0.7), "DEMO")
+
+    def close(self):
+        pass
