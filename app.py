@@ -6,11 +6,12 @@ from collections import deque
 from dataclasses import replace
 import math
 import os
+import sqlite3
 from pathlib import Path
 import sys
 import time
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, QLockFile
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase, QIcon,
                            QLinearGradient, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QInputDialog, QMenu, QMessageBox,
@@ -22,6 +23,12 @@ from games import GAME_NAMES, IdleReader, make_reader, setup_help
 from autodetect import GameDetector, choose_game
 from steering import SteeringRange
 from raceflags import FlagBanner
+from analysis import SessionStore, SessionCapture
+from coaching import LiveCoach
+from speech import Speech
+from reports import ReportWindow
+from references import LivePerformance
+from engineer import VoiceScheduler
 from windows import Hotkeys, OverlayStack, set_click_through
 
 GREEN = QColor("#29e34f")
@@ -76,6 +83,23 @@ class Overlay(QWidget):
         self.locked = False
         self.drag_offset = None
         self.error = ""
+        self.analysis_error = ""
+        try:
+            self.session_store = SessionStore(self.settings_path.parent / "sessions" / "telemetry.sqlite3")
+        except (OSError, sqlite3.Error) as exc:
+            self.session_store = SessionStore(":memory:")
+            self.analysis_error = f"Session history is temporary: {exc}"
+        self.capture = SessionCapture(self.session_store)
+        self.coach = LiveCoach(self.settings["coach_interval"])
+        self.performance = LivePerformance(self.session_store, self.settings["reference_mode"])
+        self.engineer = VoiceScheduler(self.settings["coach_interval"])
+        self.speech = Speech(self.settings_path.parent / "sessions" / "voice.log")
+        self.report_window = None
+        self.pending_report = None
+        self.pending_lap_event = None
+        self.was_driving = False
+        self.next_speech_check = 0.0
+        self.capture_failed = False
         self.closing = False
         self.preview_until = 0.0
         self.restoring_position = True
@@ -146,6 +170,8 @@ class Overlay(QWidget):
             "Record CSV    Ctrl+Alt+R", self.toggle_record)
         self.record_action.setCheckable(True)
         self.menu.addAction("Show overlay (15s preview)", self.reveal)
+        self.menu.addAction("Performance report…", self.open_report)
+        self.menu.addAction("Coaching & report settings…", lambda: self.open_report(tab=3))
         self.auto_hide_action = self.menu.addAction("Only show while driving")
         self.auto_hide_action.setCheckable(True)
         self.auto_hide_action.setChecked(self.settings["auto_hide"])
@@ -227,6 +253,7 @@ class Overlay(QWidget):
             self.toggle_record()
             if self.recorder.active:
                 return
+        self.finish_capture("Game closed or changed")
         self.reader.close()
         self.active_game = game
         self.demo = False
@@ -288,7 +315,86 @@ class Overlay(QWidget):
         self.update()
 
     def apply_scale(self, scale):
-        self.setFixedSize(round(WIDTH * scale), round(HEIGHT * scale))
+        height = self.logical_height()
+        self.setFixedSize(round(WIDTH * scale), round(height * scale))
+
+    def logical_height(self):
+        return HEIGHT + 24 * (self.settings["coaching"] + self.settings["performance"])
+
+    def set_analysis_setting(self, key, value):
+        self.settings[key] = value
+        if key in ("coaching", "performance"):
+            self.apply_scale(self.settings["scale"])
+        if key == "coach_interval":
+            self.coach.interval = value
+            self.engineer.interval = value
+        if key == "reference_mode":
+            self.performance.set_mode(value)
+            self.engineer.pause()
+            self.speech.cancel()
+            if self.report_window:
+                self.report_window.sync_settings()
+        if key == "voice_coaching" and not value:
+            self.speech.cancel()
+        if key == "auto_capture" and not value:
+            self.finish_capture("Automatic capture disabled")
+        if key == "auto_report" and not value:
+            self.pending_report = None
+        self.persist()
+        self.update()
+
+    def open_report(self, checked=False, *, tab=1, sid=None):
+        if self.report_window is None:
+            self.report_window = ReportWindow(self.session_store, self.settings)
+            self.report_window.setWindowIcon(self.make_icon())
+            self.report_window.setting_changed.connect(self.set_analysis_setting)
+            self.report_window.test_voice.connect(self.test_voice)
+            screen = self.screen() or QApplication.primaryScreen()
+            area = screen.availableGeometry()
+            self.report_window.setMinimumSize(min(820, area.width()), min(620, area.height()))
+            self.report_window.resize(min(1060, area.width()), min(850, area.height()))
+            self.report_window.move(area.center() - self.report_window.rect().center())
+        self.report_window.voice_status.setText(self.analysis_error or self.speech.check() or "")
+        screen = self.screen() or QApplication.primaryScreen()
+        if self.report_window.screen() != screen:
+            area = screen.availableGeometry()
+            self.report_window.setMinimumSize(min(820, area.width()), min(620, area.height()))
+            self.report_window.resize(min(self.report_window.width(), area.width()),
+                                      min(self.report_window.height(), area.height()))
+            self.report_window.move(area.center() - self.report_window.rect().center())
+        self.report_window.open_session(sid, tab)
+
+    def test_voice(self):
+        self.speech.speak("Voice coaching is ready.", self.settings["voice_volume"])
+        if self.report_window:
+            self.report_window.voice_status.setText(self.speech.error or "Using the installed Windows voice.")
+
+    def finish_capture(self, reason):
+        try:
+            self.capture.finish(reason, time.monotonic())
+        except sqlite3.Error as exc:
+            self.analysis_error = f"Session recording stopped: {exc}"
+            self.capture_failed = True
+        self.coach.pause()
+        self.pending_lap_event = None
+        self.performance.pause()
+        self.engineer.pause()
+        self.speech.cancel()
+
+    def session_events(self):
+        for event, sid in self.capture.events:
+            if event == "started":
+                self.coach.reset()
+                self.pending_lap_event = None
+                self.performance.reset()
+                self.engineer.reset()
+                self.speech.cancel()
+                self.pending_report = None
+                if self.report_window:
+                    self.report_window.hide()
+            elif event == "finished":
+                self.pending_report = sid
+        self.capture.events.clear()
 
     def set_rotation(self):
         value, ok = QInputDialog.getInt(self, "Steering calibration",
@@ -322,11 +428,18 @@ class Overlay(QWidget):
 
     def tick(self):
         now = time.monotonic()
+        if now >= self.next_speech_check:
+            self.next_speech_check = now + 1
+            voice_error = self.speech.check()
+            if voice_error and self.report_window:
+                self.report_window.voice_status.setText(voice_error)
         self.detect_game(now)
         self.steering_range.poll(now, self.active_game,
                                  enabled=self.settings["moza_sync"] and not self.demo)
         sample = self.reader.poll(now)
         if sample:
+            if sample.session is None:
+                sample = replace(sample, session=getattr(self.reader, "session_info", None))
             if sample.game != self.game:
                 sample = replace(sample, game=self.game)
             if self.settings["invert_steering"]:
@@ -346,7 +459,44 @@ class Overlay(QWidget):
                    and self.sample.status == "LIVE" and now - self.sample.timestamp <= .5)
         self.flag_banner.update(getattr(self.reader, "flag", None), getattr(self.reader, "flag_time", None),
                                 self.reader.status, driving or self.demo, now)
+        if self.settings["auto_capture"] and not self.capture_failed:
+            try:
+                self.capture.observe(self.reader.status, sample, getattr(self.reader, "session_info", None),
+                                     now, getattr(self.reader, "flag", None))
+            except sqlite3.Error as exc:
+                self.analysis_error = f"Session recording stopped: {exc}"
+                self.capture_failed = True
+        self.session_events()
+        if self.settings["auto_capture"] and self.capture.lap_event:
+            self.pending_lap_event = self.capture.lap_event
+        if driving and not self.was_driving and self.report_window:
+            self.report_window.hide()
+        if (driving or self.demo) and sample:
+            self.performance.update(sample, self.capture.active, self.pending_lap_event)
+            cue = self.coach.process(sample, self.pending_lap_event)
+            self.pending_lap_event = None
+            spoken = self.engineer.process(sample, cue,
+                self.performance.reference if self.performance.current_valid else None,
+                getattr(self.reader, "flag", None), self.settings["voice_coaching"] and not self.demo)
+            if self.engineer.interrupt:
+                self.speech.cancel()
+            if spoken:
+                self.speech.speak(spoken.text, self.settings["voice_volume"])
+        elif self.was_driving and not (driving or self.demo):
+            self.coach.pause()
+            self.pending_lap_event = None
+            self.performance.pause(interrupted=self.reader.status != "PAUSED")
+            self.engineer.pause()
+            self.speech.cancel()
+        self.was_driving = driving or self.demo
         self.sync_visibility(now)
+        if (self.pending_report and self.capture.active is None and not driving and not self.demo
+                and (not self.isVisible() or not self.settings["auto_hide"])):
+            sid, self.pending_report = self.pending_report, None
+            report = self.session_store.report(sid)
+            if (self.settings["auto_report"] and report and report["active_seconds"] >= 3
+                    and report["sample_count"] >= 10):
+                self.open_report(sid=sid)
         self.update()
 
     def set_auto_hide(self, enabled):
@@ -486,18 +636,19 @@ class Overlay(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.scale(self.width() / WIDTH, self.height() / HEIGHT)
+        height = self.logical_height()
+        p.scale(self.width() / WIDTH, self.height() / height)
         opacity = self.settings["opacity"]
-        bg = QLinearGradient(0, 0, WIDTH, HEIGHT)
+        bg = QLinearGradient(0, 0, WIDTH, height)
         bg.setColorAt(0, QColor(29, 36, 45, int(opacity * 255)))
         bg.setColorAt(1, QColor(10, 15, 22, int(opacity * 255)))
         p.setBrush(bg)
         p.setPen(QPen(QColor(128, 149, 169, 65), 1))
-        p.drawRoundedRect(QRectF(.5, .5, WIDTH - 1, HEIGHT - 1), 12, 12)
+        p.drawRoundedRect(QRectF(.5, .5, WIDTH - 1, height - 1), 12, 12)
         p.save()
-        p.translate(23, HEIGHT / 2)
+        p.translate(23, height / 2)
         p.rotate(-90)
-        label(p, -HEIGHT / 2, -9, HEIGHT, 18, "TELEMETRY", WHITE, 12, True,
+        label(p, -height / 2, -9, height, 18, "TELEMETRY", WHITE, 12, True,
               Qt.AlignmentFlag.AlignCenter)
         p.restore()
         self.draw_graph(p)
@@ -517,6 +668,23 @@ class Overlay(QWidget):
             elapsed = int(time.monotonic() - self.recorder.started)
             label(p, 170, 118, 128, 12,
                   f"REC  {elapsed // 60:02}:{elapsed % 60:02}", RED, 10, True)
+        row_y = HEIGHT
+        if self.settings["performance"]:
+            p.setPen(QPen(QColor(128, 149, 169, 40), 1))
+            p.drawLine(QPointF(44, row_y), QPointF(657, row_y))
+            delta = self.performance.delta
+            delta_color = MUTED if delta is None else GREEN if delta < -.0005 else RED if delta > .0005 else WHITE
+            label(p, 44, row_y + 4, 385, 15, self.performance.timing_text(), delta_color, 12)
+            reference = self.performance.reference_text() if self.performance.reference else "Reference unavailable"
+            label(p, 430, row_y + 4, 227, 15, reference, MUTED, 10, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            row_y += 24
+        if self.settings["coaching"]:
+            p.setPen(QPen(QColor(128, 149, 169, 40), 1))
+            p.drawLine(QPointF(44, row_y), QPointF(657, row_y))
+            label(p, 44, row_y + 4, 440, 15, self.coach.text(time.monotonic()), GREEN, 10)
+            voice_status = "Voice unavailable" if self.speech.error else self.engineer.status
+            label(p, 488, row_y + 4, 169, 15, voice_status, MUTED, 9,
+                  align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         p.end()
 
     def draw_flag(self, p):
@@ -656,6 +824,14 @@ class Overlay(QWidget):
         self.hotkeys.close()
         self.reader.close()
         self.steering_range.close()
+        self.finish_capture("Application closed")
+        self.speech.close()
+        if self.report_window:
+            self.report_window.hide()
+        try:
+            self.session_store.close()
+        except sqlite3.Error as exc:
+            print(f"Session close failed: {exc}", file=sys.stderr)
         try:
             self.recorder.stop()
         except OSError as exc:
@@ -678,6 +854,13 @@ def main():
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Racing Telemetry Overlay")
     app.setQuitOnLastWindowClosed(False)
+    instance_lock = QLockFile(str(ROOT / ".overlay.lock"))
+    if not instance_lock.tryLock(0):
+        message = ("The telemetry app is already running. Use its system tray icon to open controls or reports."
+                   if instance_lock.error() == QLockFile.LockError.LockFailedError else
+                   "The app cannot create its startup lock. Check that the project folder is writable.")
+        QMessageBox.information(None, "Racing Telemetry", message)
+        return 0
     window = Overlay(demo=args.demo, game=args.game)
     if args.screenshot:
         window.preview_until = time.monotonic() + 15

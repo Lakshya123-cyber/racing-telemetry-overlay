@@ -80,6 +80,36 @@ def clamp(value: float, low: float = 0, high: float = 1) -> float:
 
 
 @dataclass(frozen=True)
+class SessionInfo:
+    lap: int | None = None
+    lap_time: float | None = None
+    last_lap_time: float | None = None
+    lap_valid: bool | None = None
+    distance: float | None = None
+    track: str | None = None
+    car: str | None = None
+    track_length: float | None = None
+    uid: str | None = None
+    in_garage: bool = False
+
+
+def game_time(value):
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def game_position(distance, length):
+    if distance is None or not length or not math.isfinite(distance):
+        return None
+    value = distance / length
+    return value if math.isfinite(value) and 0 <= value <= 1 else None
+
+
+def game_text(data, utf16=False):
+    text = bytes(data).decode("utf-16-le" if utf16 else "utf-8", errors="replace").split("\0", 1)[0].strip()
+    return text or None
+
+
+@dataclass(frozen=True)
 class Sample:
     timestamp: float
     packet_id: int
@@ -91,6 +121,7 @@ class Sample:
     speed: float = 0.0
     status: str = "LIVE"
     game: str = "acc"
+    session: SessionInfo | None = None
 
     def degrees(self, rotation: int) -> float:
         return self.steering * rotation / 2
@@ -152,6 +183,9 @@ class ACCReader:
         self.last_session = None
         self.completed_laps = 0
         self.flag = self.flag_time = None
+        self.statics = None
+        self.static_retry = 0.0
+        self.session_info = SessionInfo()
 
     def poll(self, now: float) -> Sample | None:
         if self.physics is None:
@@ -168,6 +202,22 @@ class ACCReader:
                 self.status = "WAITING FOR ACC"
                 return None
         graphics = Graphics.from_buffer_copy(self.graphics.read())
+        if self.statics is None and now >= self.static_retry:
+            self.static_retry = now + 1
+            try:
+                self.statics = ReadOnlyMapping("Local\\acpmf_static", 200)
+            except OSError:
+                pass
+        static = self.statics.read() if self.statics else None
+        position = graphics.normalized_position
+        self.session_info = SessionInfo(
+            lap=graphics.completed_laps + 1 if graphics.completed_laps >= 0 else None,
+            lap_time=graphics.current_time / 1000 if graphics.current_time >= 0 else None,
+            last_lap_time=game_time(graphics.last_time / 1000), lap_valid=bool(graphics.valid_lap),
+            distance=position if math.isfinite(position) and 0 <= position <= 1 else None,
+            track=game_text(static[134:200], True) if static else None,
+            car=game_text(static[68:134], True) if static else None,
+            uid=f"{graphics.session}:{graphics.wipers_and_stints[4]}", in_garage=bool(graphics.setup_menu))
         set_flag(self, acc_flag(graphics), now)
         state = graphics.status
         if state == 0 or graphics.session != self.last_session or graphics.completed_laps < self.completed_laps:
@@ -196,7 +246,7 @@ class ACCReader:
         if changed:
             self.last_packet = packet
             self.last_update = now
-        if now - self.last_update > 2:
+        if now - self.last_update > 2 and self.status != "PAUSED":
             self.close()  # Release old pages so a restarted game can be discovered.
             self.status = "WAITING FOR ACC"
             return None
@@ -207,10 +257,11 @@ class ACCReader:
         return decode(data, now)
 
     def close(self):
-        for mapping in (self.physics, self.graphics):
+        for mapping in (self.physics, self.graphics, self.statics):
             if mapping:
                 mapping.close()
         self.physics = self.graphics = None
+        self.statics = None
         self.flag = self.flag_time = None
 
 
@@ -233,7 +284,11 @@ class DemoReader:
         return Sample(now, self.packet, throttle, brake,
                       0.7 * max(0, 1 - abs(phase - 0.57) * 40),
                       clamp(steer * 1.3 + math.sin(t * 38) * 0.06, -1, 1),
-                      steer, 150 + 65 * math.sin(t * 0.7), "DEMO")
+                      steer, 150 + 65 * math.sin(t * 0.7), "DEMO",
+                      session=SessionInfo(lap=int(t // 45) + 1, lap_time=t % 45,
+                                          last_lap_time=45 if t >= 45 else None, lap_valid=True,
+                                          distance=(t % 45) / 45, track="Demo circuit", car="Demo car",
+                                          track_length=3000, uid="demo"))
 
     def close(self):
         pass

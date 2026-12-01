@@ -12,11 +12,18 @@ from ctypes import wintypes as W
 import math
 import socket
 import struct
+from dataclasses import replace
 
-from telemetry import ACCReader, ReadOnlyMapping, Sample, clamp
+from telemetry import ACCReader, ReadOnlyMapping, Sample, SessionInfo, clamp, game_text, game_time, game_position
 from raceflags import ams_flag, lmu_flag, set_flag
 
 GAME_NAMES = {"acc": "ACC", "f125": "F1 25", "ams2": "Automobilista 2", "lmu": "Le Mans Ultimate"}
+F1_TRACKS = {0: "Melbourne", 2: "Shanghai", 3: "Sakhir", 4: "Catalunya", 5: "Monaco",
+             6: "Montreal", 7: "Silverstone", 9: "Hungaroring", 10: "Spa", 11: "Monza",
+             12: "Singapore", 13: "Suzuka", 14: "Abu Dhabi", 15: "Texas", 16: "Brazil",
+             17: "Austria", 19: "Mexico", 20: "Baku", 26: "Zandvoort", 27: "Imola",
+             29: "Jeddah", 30: "Miami", 31: "Las Vegas", 32: "Losail",
+             39: "Silverstone (Reverse)", 40: "Austria (Reverse)", 41: "Zandvoort (Reverse)"}
 
 
 class IdleReader:
@@ -59,6 +66,7 @@ class SharedReader:
         self.next_connect = 0.0
         self.status = self.waiting
         self.flag = self.flag_time = None
+        self.session_info = SessionInfo()
 
     @property
     def waiting(self):
@@ -133,6 +141,23 @@ class AMS2Reader(SharedReader):
         viewed, count = struct.unpack_from("<ii", data, 20)
         self.status = {2: "LIVE", 3: "PAUSED", 4: "IN MENUS", 6: "REPLAY", 7: "REPLAY"}.get(state, "WAITING FOR SESSION")
         race_state = struct.unpack_from("<I", data, 16)[0]
+        track_length = game_time(struct.unpack_from("<f", data, 6704)[0])
+        participant = 28 + viewed * 100 if 0 <= viewed < count <= 64 else None
+        distance = struct.unpack_from("<f", data, participant + 80)[0] if participant is not None else None
+        completed = struct.unpack_from("<I", data, participant + 88)[0] if participant is not None else None
+        current_time = struct.unpack_from("<f", data, 6724)[0]
+        track_parts = [game_text(data[6576:6640]), game_text(data[6640:6704])]
+        garage = struct.unpack_from("<I", data, 6808)[0] == 4
+        self.session_info = SessionInfo(
+            lap=completed + 1 if completed is not None else None,
+            lap_time=current_time if math.isfinite(current_time) and current_time >= 0 else None,
+            last_lap_time=game_time(struct.unpack_from("<f", data, 6720)[0]),
+            lap_valid=not bool(data[6712]),
+            distance=game_position(distance, track_length),
+            track=" · ".join(p for p in track_parts if p) or None, car=game_text(data[6444:6508]),
+            track_length=track_length, in_garage=garage)
+        if garage and self.status == "LIVE":
+            self.status = "IN GARAGE"
         set_flag(self, ams_flag(struct.unpack_from("<I", data, 6800)[0]), now)
         if self.status == "LIVE" and race_state in (3, 4, 5, 6):
             self.status = "SESSION ENDED"
@@ -240,16 +265,32 @@ class LMUReader(SharedReader):
             self.status = "SESSION ENDED"
         scoring_count = struct.unpack_from("<i", data, self.SCORING + 104)[0]
         finish, blue, yellow = 0, False, phase == 6
+        own_scoring = None
         if 0 < scoring_count <= 104:
             for index in range(scoring_count):
                 scoring = self.SCORING + 560 + index * 584
                 if struct.unpack_from("<i", data, scoring)[0] == slot:
+                    own_scoring = scoring
                     finish = data[scoring + 103]
                     blue = data[scoring + 504] == 6
                     yellow = yellow or bool(data[scoring + 505])
                     if finish in (1, 2, 3) and self.status == "LIVE":
                         self.status = "SESSION ENDED"
                     break
+        lap_number = struct.unpack_from("<i", data, base + 20)[0]
+        if own_scoring is not None:
+            lap_number = struct.unpack_from("<h", data, own_scoring + 100)[0] + 1
+        lap_time = elapsed - struct.unpack_from("<d", data, base + 24)[0]
+        track_length = game_time(struct.unpack_from("<d", data, self.SCORING + 88)[0])
+        distance = struct.unpack_from("<d", data, own_scoring + 104)[0] if own_scoring is not None else None
+        self.session_info = SessionInfo(
+            lap=lap_number if lap_number >= 1 else None,
+            lap_time=lap_time if math.isfinite(lap_time) and lap_time >= 0 else None,
+            last_lap_time=game_time(struct.unpack_from("<d", data, own_scoring + 168)[0]) if own_scoring is not None else None,
+            lap_valid=not bool(data[base + 745]),
+            distance=game_position(distance, track_length),
+            track=game_text(data[base + 96:base + 160]), car=game_text(data[base + 32:base + 96]),
+            track_length=track_length, in_garage=location == 2 or not realtime)
         set_flag(self, lmu_flag(phase, finish, blue, yellow), now)
         if not math.isfinite(elapsed):
             self.status = "INVALID LMU TELEMETRY"
@@ -288,6 +329,7 @@ class F125Reader:
         self.fia_flag = None
         self.fia_flag_time = self.last_packet_time = None
         self.red_flag = self.checkered = False
+        self.session_info = SessionInfo()
         self.status = "WAITING FOR F1 25 UDP"
 
     def update_flag(self, now):
@@ -330,6 +372,7 @@ class F125Reader:
             self.driver_status = self.result_status = None
             self.fia_flag = self.fia_flag_time = None
             self.red_flag = self.checkered = False
+            self.session_info = SessionInfo(uid=str(session))
         self.last_packet_time = now
         self.update_flag(now)
         if packet_type == 7:
@@ -341,10 +384,25 @@ class F125Reader:
             return None
         if packet_type == 1:
             self.paused, self.spectating = bool(data[29 + 14]), bool(data[29 + 15])
+            track_id = struct.unpack_from("<b", data, 29 + 7)[0]
+            length = struct.unpack_from("<H", data, 29 + 4)[0]
+            formula = data[29 + 8]
+            self.session_info = replace(self.session_info, track=F1_TRACKS.get(track_id, f"Track {track_id}"),
+                                        track_length=length or None, car="F2" if formula == 2 else "F1")
             return None
         if packet_type == 2:
             if player < 22:
                 self.driver_status, self.result_status = struct.unpack_from("<BB", data, 29 + player * 57 + 44)
+                lap_base = 29 + player * 57
+                last, current = struct.unpack_from("<II", data, lap_base)
+                lap = data[lap_base + 33]
+                distance = struct.unpack_from("<f", data, lap_base + 20)[0]
+                length = self.session_info.track_length
+                self.session_info = replace(self.session_info, lap=lap if lap >= 1 else None,
+                                            lap_time=current / 1000, last_lap_time=game_time(last / 1000),
+                                            lap_valid=not bool(data[lap_base + 37]),
+                                            distance=game_position(distance, length),
+                                            in_garage=self.driver_status == 0)
                 if self.result_status == 3:
                     self.checkered = True
                 self.update_flag(now)

@@ -63,8 +63,12 @@ class NativeMappingTests(unittest.TestCase):
         self.names = {key: f"Local\\ACCOverlayTest_{uuid.uuid4().hex}_{key}" for key in ("physics", "graphics")}
         self.created = []
         self.reader = ACCReader()
-        self.reader_patch = patch("telemetry.ReadOnlyMapping", side_effect=lambda name, size:
-                                 ReadOnlyMapping(self.names[name.rsplit("_", 1)[1]], size))
+        def test_mapping(name, size):
+            key = name.rsplit("_", 1)[1]
+            if key not in self.names:
+                raise OSError("Optional static mapping is unavailable")
+            return ReadOnlyMapping(self.names[key], size)
+        self.reader_patch = patch("telemetry.ReadOnlyMapping", side_effect=test_mapping)
         self.reader_patch.start()
 
     def make_page(self, key, data):
@@ -136,6 +140,36 @@ class NativeMappingTests(unittest.TestCase):
         self.assertIsNone(self.reader.poll(10.1))
         self.assertEqual(self.reader.flag, "blue")
         self.assertEqual(self.reader.flag_time, 10.1)
+
+    def test_acc_lap_metadata_and_optional_static_names(self):
+        self.names["static"] = f"Local\\ACCOverlayTest_{uuid.uuid4().hex}_static"
+        self.make_page("physics", packet())
+        data = graphics_packet()
+        graphics = Graphics.from_buffer_copy(data)
+        graphics.completed_laps = 3
+        graphics.current_time = 25000
+        graphics.last_time = 86392
+        graphics.normalized_position = .25
+        graphics.valid_lap = 1
+        self.make_page("graphics", bytes(graphics))
+        static = bytearray(200)
+        static[68:84] = "Test car".encode("utf-16-le")
+        static[134:158] = "Test circuit".encode("utf-16-le")
+        self.make_page("static", bytes(static))
+        self.reader.poll(10)
+        info = self.reader.session_info
+        self.assertEqual((info.lap, info.lap_time, info.last_lap_time), (4, 25, 86.392))
+        self.assertEqual(info.distance, .25)
+        self.assertEqual((info.track, info.car), ("Test circuit", "Test car"))
+        self.assertTrue(info.lap_valid)
+
+    def test_long_pause_does_not_turn_into_disconnection(self):
+        self.make_page("physics", packet())
+        self.make_page("graphics", graphics_packet(state=3))
+        self.reader.poll(10)
+        self.reader.poll(30)
+        self.assertEqual(self.reader.status, "PAUSED")
+        self.assertIsNotNone(self.reader.physics)
 
 
 class StorageTests(unittest.TestCase):

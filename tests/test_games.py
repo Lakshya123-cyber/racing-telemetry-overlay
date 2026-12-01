@@ -58,6 +58,64 @@ def f1_packet(frame=1, player=4, session=123, session_time=None, kind=6, fmt=202
 
 
 class AdapterTests(unittest.TestCase):
+    def test_ams_session_metadata_and_garage(self):
+        data = bytearray(ams_frame())
+        struct.pack_into("<fI", data, 28 + 80, 1500, 0)
+        struct.pack_into("<I", data, 28 + 88, 3)
+        data[6444:6444 + 8] = b"Test car"
+        data[6576:6576 + 12] = b"Test circuit"
+        struct.pack_into("<f", data, 6704, 3000)
+        struct.pack_into("<ff", data, 6720, 86.392, 43)
+        reader = AMS2Reader()
+        reader.parse(data, 10)
+        info = reader.session_info
+        self.assertEqual((info.lap, info.track, info.car), (4, "Test circuit", "Test car"))
+        self.assertAlmostEqual(info.distance, .5)
+        self.assertAlmostEqual(info.last_lap_time, 86.392, places=4)
+        self.assertTrue(info.lap_valid)
+        struct.pack_into("<I", data, 6808, 4)
+        self.assertIsNone(reader.parse(data, 11)[1])
+        self.assertEqual(reader.status, "IN GARAGE")
+
+    def test_lmu_scoring_lap_metadata(self):
+        data = bytearray(lmu_frame(elapsed=100))
+        car = 128468 + 1888 * 2
+        scoring = 1632 + 560
+        struct.pack_into("<d", data, 1632 + 88, 6000)
+        struct.pack_into("<h", data, scoring + 100, 4)
+        struct.pack_into("<d", data, scoring + 104, 1500)
+        struct.pack_into("<d", data, scoring + 168, 90)
+        struct.pack_into("<d", data, car + 24, 80)
+        data[car + 32:car + 40] = b"Test car"
+        data[car + 96:car + 108] = b"Test circuit"
+        data[car + 745] = 1
+        reader = LMUReader()
+        reader.parse(data, 10)
+        info = reader.session_info
+        self.assertEqual((info.lap, info.lap_time, info.last_lap_time), (5, 20, 90))
+        self.assertEqual(info.distance, .25)
+        self.assertFalse(info.lap_valid)
+        self.assertEqual(info.track, "Test circuit")
+
+    def test_f1_player_lap_timing_and_distance(self):
+        reader = F125Reader()
+        session = f1_packet(kind=1)
+        struct.pack_into("<H", session, 33, 5000)
+        session[36] = 0  # Melbourne
+        reader.consume(session, 10)
+        lap = f1_packet(kind=2)
+        base = 29 + 57 * 4
+        struct.pack_into("<II", lap, base, 86392, 25000)
+        struct.pack_into("<f", lap, base + 20, 1250)
+        lap[base + 33] = 5
+        lap[base + 37] = 1
+        reader.consume(lap, 10.1)
+        info = reader.session_info
+        self.assertEqual((info.lap, info.lap_time, info.last_lap_time), (5, 25, 86.392))
+        self.assertEqual(info.distance, .25)
+        self.assertFalse(info.lap_valid)
+        self.assertEqual(info.track, "Melbourne")
+
     def test_ams_and_lmu_race_end_without_losing_telemetry_connection(self):
         ams = AMS2Reader()
         for state in (3, 4, 5, 6):

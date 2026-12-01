@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parent
 DEFAULTS = {"x": 80, "y": 80, "scale": 1.0, "history": 8,
             "rotation": 900, "opacity": 0.88, "invert_steering": False,
             "game": "acc", "udp_port": 20777, "moza_sync": True, "auto_hide": True,
-            "rotation_by_game": {}}
+            "rotation_by_game": {}, "auto_capture": True, "auto_report": True,
+            "coaching": True, "voice_coaching": True, "voice_volume": 45,
+            "coach_interval": 20, "performance": True, "reference_mode": "personal_best"}
 
 
 def load_settings(path: Path = ROOT / "settings.json") -> dict:
@@ -26,16 +28,20 @@ def load_settings(path: Path = ROOT / "settings.json") -> dict:
         for name, low, high, cast in (("x", -30000, 30000, int), ("y", -30000, 30000, int),
                                      ("scale", 0.6, 2.5, float), ("history", 3, 30, int),
                                      ("rotation", 90, 2520, int), ("opacity", 0.2, 1, float),
-                                     ("udp_port", 1024, 65535, int)):
+                                     ("udp_port", 1024, 65535, int),
+                                     ("voice_volume", 0, 100, int), ("coach_interval", 10, 120, int)):
             try:
                 value = cast(raw[name])
                 if low <= value <= high:
                     settings[name] = value
             except (KeyError, TypeError, ValueError, OverflowError):
                 pass
-        for name in ("invert_steering", "moza_sync", "auto_hide"):
+        for name in ("invert_steering", "moza_sync", "auto_hide", "auto_capture",
+                     "auto_report", "coaching", "voice_coaching", "performance"):
             if isinstance(raw.get(name), bool):
                 settings[name] = raw[name]
+        if raw.get("reference_mode") in ("personal_best", "session_best", "previous_valid"):
+            settings["reference_mode"] = raw["reference_mode"]
         if raw.get("game") in ("acc", "f125", "ams2", "lmu"):
             settings["game"] = raw["game"]
         ranges = raw.get("rotation_by_game")

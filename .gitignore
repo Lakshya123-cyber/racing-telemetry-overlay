@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 settings.json
 recordings/
+sessions/
+.overlay.lock
 artifacts/
 launcher.log
 settings.json
