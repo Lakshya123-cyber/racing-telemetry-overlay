@@ -260,7 +260,10 @@ class LMUReader(SharedReader):
         phase = data[self.SCORING + 108]
         realtime = data[self.SCORING + 115]
         location = data[72 + 24]
-        self.status = "PAUSED" if phase == 9 else "LIVE" if realtime and location == 3 else "REPLAY / MONITOR"
+        # Some LMU builds leave appInfo.mOptionsLocation at its default zero
+        # even in the cockpit. Scoring's realtime flag remains authoritative.
+        on_track = realtime and location in (0, 3)
+        self.status = "PAUSED" if phase == 9 else "LIVE" if on_track else "REPLAY / MONITOR"
         if phase in (7, 8):
             self.status = "SESSION ENDED"
         scoring_count = struct.unpack_from("<i", data, self.SCORING + 104)[0]

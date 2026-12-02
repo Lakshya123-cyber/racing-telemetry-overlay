@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from dataclasses import replace
+from functools import lru_cache
 import math
 import os
 import sqlite3
@@ -24,11 +25,8 @@ from autodetect import GameDetector, choose_game
 from steering import SteeringRange
 from raceflags import FlagBanner
 from analysis import SessionStore, SessionCapture
-from coaching import LiveCoach
-from speech import Speech
 from reports import ReportWindow
 from references import LivePerformance
-from engineer import VoiceScheduler
 from windows import Hotkeys, OverlayStack, set_click_through
 
 GREEN = QColor("#29e34f")
@@ -40,6 +38,7 @@ WIDTH, HEIGHT = 690, 136
 GRAPH_TOP, GRAPH_HEIGHT = 25, 90
 
 
+@lru_cache(maxsize=24)
 def font(size, bold=False):
     f = QFont("Segoe UI")
     f.setPixelSize(size)
@@ -52,6 +51,31 @@ def label(p, x, y, w, h, text, color=MUTED, size=10, bold=False,
     p.setFont(font(size, bold))
     p.setPen(color)
     p.drawText(QRectF(x, y, w, h), align, text)
+
+
+def trace_path(history, key, now, seconds, x=44, y=GRAPH_TOP, w=350, h=GRAPH_HEIGHT):
+    """Coalesce constant input runs while preserving spikes and telemetry gaps."""
+    path = QPainterPath()
+    previous_time = previous_value = pending = None
+    for sample in history:
+        value = getattr(sample, key)
+        point = (x + w * (1 - (now - sample.timestamp) / seconds), y + h * (1 - value))
+        if previous_time is None or sample.timestamp - previous_time > .15:
+            if pending is not None:
+                path.lineTo(*pending)
+            path.moveTo(*point)
+            pending = None
+        elif value == previous_value:
+            pending = point
+        else:
+            if pending is not None:
+                path.lineTo(*pending)
+                pending = None
+            path.lineTo(*point)
+        previous_time, previous_value = sample.timestamp, value
+    if pending is not None:
+        path.lineTo(*pending)
+    return path
 
 
 class Overlay(QWidget):
@@ -90,15 +114,13 @@ class Overlay(QWidget):
             self.session_store = SessionStore(":memory:")
             self.analysis_error = f"Session history is temporary: {exc}"
         self.capture = SessionCapture(self.session_store)
-        self.coach = LiveCoach(self.settings["coach_interval"])
         self.performance = LivePerformance(self.session_store, self.settings["reference_mode"])
-        self.engineer = VoiceScheduler(self.settings["coach_interval"])
-        self.speech = Speech(self.settings_path.parent / "sessions" / "voice.log")
         self.report_window = None
         self.pending_report = None
+        self.report_idle_since = None
         self.pending_lap_event = None
         self.was_driving = False
-        self.next_speech_check = 0.0
+        self.next_repaint = 0.0
         self.capture_failed = False
         self.closing = False
         self.preview_until = 0.0
@@ -130,6 +152,7 @@ class Overlay(QWidget):
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.show()
         self.hotkeys = Hotkeys({"L": self.toggle_lock, "R": self.toggle_record,
+                                "H": self.toggle_overlay,
                                 "Q": self.close}, self)
         if self.hotkeys.failed:
             self.error = "Hotkey unavailable: " + \
@@ -170,8 +193,12 @@ class Overlay(QWidget):
             "Record CSV    Ctrl+Alt+R", self.toggle_record)
         self.record_action.setCheckable(True)
         self.menu.addAction("Show overlay (15s preview)", self.reveal)
+        self.overlay_action = self.menu.addAction("Show live overlay    Ctrl+Alt+H")
+        self.overlay_action.setCheckable(True)
+        self.overlay_action.setChecked(self.settings["show_overlay"])
+        self.overlay_action.triggered.connect(self.set_overlay_enabled)
         self.menu.addAction("Performance report…", self.open_report)
-        self.menu.addAction("Coaching & report settings…", lambda: self.open_report(tab=3))
+        self.menu.addAction("Report settings…", lambda: self.open_report(tab=3))
         self.auto_hide_action = self.menu.addAction("Only show while driving")
         self.auto_hide_action.setCheckable(True)
         self.auto_hide_action.setChecked(self.settings["auto_hide"])
@@ -319,23 +346,17 @@ class Overlay(QWidget):
         self.setFixedSize(round(WIDTH * scale), round(height * scale))
 
     def logical_height(self):
-        return HEIGHT + 24 * (self.settings["coaching"] + self.settings["performance"])
+        return HEIGHT + 24 * self.settings["performance"]
 
     def set_analysis_setting(self, key, value):
         self.settings[key] = value
-        if key in ("coaching", "performance"):
+        if key == "performance":
             self.apply_scale(self.settings["scale"])
-        if key == "coach_interval":
-            self.coach.interval = value
-            self.engineer.interval = value
+            self.performance.reset()
         if key == "reference_mode":
             self.performance.set_mode(value)
-            self.engineer.pause()
-            self.speech.cancel()
             if self.report_window:
                 self.report_window.sync_settings()
-        if key == "voice_coaching" and not value:
-            self.speech.cancel()
         if key == "auto_capture" and not value:
             self.finish_capture("Automatic capture disabled")
         if key == "auto_report" and not value:
@@ -343,31 +364,34 @@ class Overlay(QWidget):
         self.persist()
         self.update()
 
-    def open_report(self, checked=False, *, tab=1, sid=None):
-        if self.report_window is None:
+    def open_report(self, checked=False, *, tab=1, sid=None, automatic=False):
+        created = self.report_window is None
+        if created:
             self.report_window = ReportWindow(self.session_store, self.settings)
             self.report_window.setWindowIcon(self.make_icon())
             self.report_window.setting_changed.connect(self.set_analysis_setting)
-            self.report_window.test_voice.connect(self.test_voice)
-            screen = self.screen() or QApplication.primaryScreen()
-            area = screen.availableGeometry()
-            self.report_window.setMinimumSize(min(820, area.width()), min(620, area.height()))
-            self.report_window.resize(min(1060, area.width()), min(850, area.height()))
-            self.report_window.move(area.center() - self.report_window.rect().center())
-        self.report_window.voice_status.setText(self.analysis_error or self.speech.check() or "")
+        self.report_window.analysis_status.setText(self.analysis_error)
         screen = self.screen() or QApplication.primaryScreen()
-        if self.report_window.screen() != screen:
+        if created or automatic or self.report_window.screen() != screen:
             area = screen.availableGeometry()
-            self.report_window.setMinimumSize(min(820, area.width()), min(620, area.height()))
-            self.report_window.resize(min(self.report_window.width(), area.width()),
-                                      min(self.report_window.height(), area.height()))
-            self.report_window.move(area.center() - self.report_window.rect().center())
+            width, height = max(1, area.width() - 32), max(1, area.height() - 32)
+            self.report_window.setMinimumSize(min(700, width), min(500, height))
+            self.report_window.resize(min(860, width), min(650, height))
+            self.report_window.move(area.topLeft() + QPointF(16, 16).toPoint())
         self.report_window.open_session(sid, tab)
 
-    def test_voice(self):
-        self.speech.speak("Voice coaching is ready.", self.settings["voice_volume"])
-        if self.report_window:
-            self.report_window.voice_status.setText(self.speech.error or "Using the installed Windows voice.")
+    def report_ready(self, now):
+        # A checkered flag ends capture, but the driver can still be on track.
+        exited = self.auto_game and self.active_game is None
+        outside = self.reader.status in ("IN GARAGE", "IN MENUS", "REPLAY / MONITOR")
+        if not (exited or outside):
+            self.report_idle_since = None
+            return False
+        if exited:
+            return True
+        if self.report_idle_since is None:
+            self.report_idle_since = now
+        return now - self.report_idle_since >= 2
 
     def finish_capture(self, reason):
         try:
@@ -375,20 +399,14 @@ class Overlay(QWidget):
         except sqlite3.Error as exc:
             self.analysis_error = f"Session recording stopped: {exc}"
             self.capture_failed = True
-        self.coach.pause()
         self.pending_lap_event = None
         self.performance.pause()
-        self.engineer.pause()
-        self.speech.cancel()
 
     def session_events(self):
         for event, sid in self.capture.events:
             if event == "started":
-                self.coach.reset()
                 self.pending_lap_event = None
                 self.performance.reset()
-                self.engineer.reset()
-                self.speech.cancel()
                 self.pending_report = None
                 if self.report_window:
                     self.report_window.hide()
@@ -428,11 +446,6 @@ class Overlay(QWidget):
 
     def tick(self):
         now = time.monotonic()
-        if now >= self.next_speech_check:
-            self.next_speech_check = now + 1
-            voice_error = self.speech.check()
-            if voice_error and self.report_window:
-                self.report_window.voice_status.setText(voice_error)
         self.detect_game(now)
         self.steering_range.poll(now, self.active_game,
                                  enabled=self.settings["moza_sync"] and not self.demo)
@@ -471,36 +484,42 @@ class Overlay(QWidget):
             self.pending_lap_event = self.capture.lap_event
         if driving and not self.was_driving and self.report_window:
             self.report_window.hide()
-        if (driving or self.demo) and sample:
+        if (driving or self.demo) and sample and self.settings["performance"]:
             self.performance.update(sample, self.capture.active, self.pending_lap_event)
-            cue = self.coach.process(sample, self.pending_lap_event)
             self.pending_lap_event = None
-            spoken = self.engineer.process(sample, cue,
-                self.performance.reference if self.performance.current_valid else None,
-                getattr(self.reader, "flag", None), self.settings["voice_coaching"] and not self.demo)
-            if self.engineer.interrupt:
-                self.speech.cancel()
-            if spoken:
-                self.speech.speak(spoken.text, self.settings["voice_volume"])
+        elif sample:
+            self.pending_lap_event = None
         elif self.was_driving and not (driving or self.demo):
-            self.coach.pause()
             self.pending_lap_event = None
             self.performance.pause(interrupted=self.reader.status != "PAUSED")
-            self.engineer.pause()
-            self.speech.cancel()
         self.was_driving = driving or self.demo
         self.sync_visibility(now)
+        report_ready = self.report_ready(now)
         if (self.pending_report and self.capture.active is None and not driving and not self.demo
+                and report_ready
                 and (not self.isVisible() or not self.settings["auto_hide"])):
             sid, self.pending_report = self.pending_report, None
             report = self.session_store.report(sid)
             if (self.settings["auto_report"] and report and report["active_seconds"] >= 3
                     and report["sample_count"] >= 10):
-                self.open_report(sid=sid)
-        self.update()
+                self.open_report(sid=sid, automatic=True)
+        if self.isVisible() and now >= self.next_repaint:
+            period = 1 / 30
+            self.next_repaint = now + period - ((now - self.next_repaint) % period)
+            self.update()
 
     def set_auto_hide(self, enabled):
         self.settings["auto_hide"] = enabled
+        self.preview_until = 0.0
+        self.persist()
+        self.sync_visibility(time.monotonic())
+
+    def toggle_overlay(self):
+        self.set_overlay_enabled(not self.settings["show_overlay"])
+
+    def set_overlay_enabled(self, enabled):
+        self.settings["show_overlay"] = bool(enabled)
+        self.overlay_action.setChecked(bool(enabled))
         self.preview_until = 0.0
         self.persist()
         self.sync_visibility(time.monotonic())
@@ -512,8 +531,8 @@ class Overlay(QWidget):
             self.preview_until = 0.0
         interacting = self.isVisible() and (self.drag_offset is not None or self.menu.isVisible()
                                              or QApplication.activeModalWidget() is not None)
-        visible = (self.demo or not self.settings["auto_hide"] or driving
-                   or self.flag_banner.notice_active(now) or now < self.preview_until or interacting)
+        visible = ((self.settings["show_overlay"] and (self.demo or not self.settings["auto_hide"] or driving
+                   or self.flag_banner.notice_active(now))) or now < self.preview_until or interacting)
         if visible and not self.isVisible():
             self.show()
         elif not visible and self.isVisible():
@@ -678,13 +697,6 @@ class Overlay(QWidget):
             reference = self.performance.reference_text() if self.performance.reference else "Reference unavailable"
             label(p, 430, row_y + 4, 227, 15, reference, MUTED, 10, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             row_y += 24
-        if self.settings["coaching"]:
-            p.setPen(QPen(QColor(128, 149, 169, 40), 1))
-            p.drawLine(QPointF(44, row_y), QPointF(657, row_y))
-            label(p, 44, row_y + 4, 440, 15, self.coach.text(time.monotonic()), GREEN, 10)
-            voice_status = "Voice unavailable" if self.speech.error else self.engineer.status
-            label(p, 488, row_y + 4, 169, 15, voice_status, MUTED, 9,
-                  align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         p.end()
 
     def draw_flag(self, p):
@@ -732,22 +744,7 @@ class Overlay(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setClipRect(QRectF(x - 1, y - 2, w + 2, h + 4))
         for key, color in [("throttle", GREEN), ("brake", RED)]:
-            path = QPainterPath()
-            previous = None
-            for sample in self.history:
-                xx = x + w * (1 - (now - sample.timestamp) / seconds)
-                value = abs(getattr(sample, key))
-                yy = y + h * (1 - value)
-                if previous is None or sample.timestamp - previous > .15:
-                    path.moveTo(xx, yy)
-                else:
-                    path.lineTo(xx, yy)
-                previous = sample.timestamp
-            glow = QColor(color)
-            glow.setAlpha(32)
-            p.setPen(QPen(glow, 5, Qt.PenStyle.SolidLine,
-                     Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            p.drawPath(path)
+            path = trace_path(self.history, key, now, seconds, x, y, w, h)
             p.setPen(QPen(color, 1.8, Qt.PenStyle.SolidLine,
                      Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             p.drawPath(path)
@@ -825,7 +822,6 @@ class Overlay(QWidget):
         self.reader.close()
         self.steering_range.close()
         self.finish_capture("Application closed")
-        self.speech.close()
         if self.report_window:
             self.report_window.hide()
         try:

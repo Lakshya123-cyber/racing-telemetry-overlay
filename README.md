@@ -12,6 +12,8 @@ See throttle, braking, steering, and available force feedback output while drivi
 
 ## Features
 
+New race-engineering development currently focuses on **ACC**. The other simulator adapters retain their existing overlay, recording, and visual report features.
+
 - Scrolling throttle and brake traces with adjustable history from 3–30 seconds.
 - Live brake, throttle, and FFB bars, plus a rotating steering wheel and estimated angle.
 - A slim red, blue, yellow, green, or checkered flag strip above the graph and input bars.
@@ -19,8 +21,6 @@ See throttle, braking, steering, and available force feedback output while drivi
 - Automatic visibility during live driving, with hiding outside sessions and after reported race finishes.
 - Automatic session capture and a desktop performance report that opens after driving.
 - Saved session history, lap comparison, and measured driving insights.
-- A compact coaching line under the graphs, with optional offline Windows voice cues.
-- Saved reference laps, distance-aligned live deltas, and workload-aware voice timing.
 - Draggable, resizable, translucent window with saved position and appearance.
 - Click-through locking, global shortcuts, and system tray controls.
 - Automatic steering-range synchronization with MOZA Pit House.
@@ -153,6 +153,8 @@ Use a game build exposing native **`LMU_Data`** shared memory, select borderless
 
 A third-party rFactor 2 shared-memory plugin is **not required** for this adapter. Older builds without the native interface are unsupported.
 
+Some LMU builds leave the application UI-location field at zero while driving. The adapter uses the scoring realtime flag in that case, while explicit monitor/loading states and paused sessions remain hidden. Automatic process detection and live native samples have been checked with LMU running.
+
 The player vehicle index comes from the game. Telemetry is copied under the SDK's shared lock: the data mapping is read-only, while the separate synchronization page is updated to acquire and release the lock.
 
 ## Controls
@@ -164,8 +166,9 @@ The player vehicle index comes from the game. Telemetry is copied under the SDK'
 | Resize | **Ctrl + mouse wheel**, or the **Size** menu |
 | Lock/unlock and toggle click-through | **Ctrl+Alt+L** |
 | Start/stop CSV recording | **Ctrl+Alt+R** |
+| Hide/show the live overlay while recording continues | **Ctrl+Alt+H**, or **Show live overlay** in the tray menu |
 | Review sessions | Tray/right-click → **Performance report…** |
-| Configure coaching and automatic reports | Tray/right-click → **Coaching & report settings…** |
+| Configure recording and automatic reports | Tray/right-click → **Report settings…** |
 | Quit | **Ctrl+Alt+Q** |
 | Show and unlock a temporary setup preview | Double-click the tray icon, or choose **Show overlay (15s preview)** |
 
@@ -235,17 +238,17 @@ The integration sends only local **read requests**. It does not change wheelbase
 
 The local protocol is documented by the [AZOM project](https://github.com/giantorth/AZOM/blob/main/docs/protocol/pithouse-udp/README.md). MOZA describes the total steering range in its [Pit House user manual](https://support.mozaracing.com/en/support/solutions/articles/70000625635-moza-pit-house-user-manual).
 
-## Session reports and live coaching
+## Session reports
 
-Session capture, the live timing row, the coaching line, voice coaching, and automatic report opening are enabled by default. Launch **`start.vbs`** as usual; everything runs in the same tray app.
+Session capture, the live timing row, and automatic report opening are enabled by default. Launch **`start.vbs`** as usual; everything runs in the same tray app.
 
-1. Start driving: the overlay appears, captures inputs, and provides brief coaching when a measured pattern warrants it.
-2. Finish the race, return to the garage/session menu, or close the detected game: the overlay hides and the performance report opens on the overlay's monitor. Garage/menu transitions must remain stable for three seconds. Very short captures (under three seconds or ten samples) stay in history without opening a report automatically.
+1. Start driving: the overlay appears, captures inputs, and shows live lap timing when available.
+2. Crossing the checkered flag ends recording and saves the report without opening it over the game. Return to the garage/session menu or close the detected game to open it automatically. Garage/menu transitions must remain stable; pausing on track does not open it. The report opens in the top-left of the overlay's monitor at 860 × 650 or smaller to fit the screen, and can be resized. Very short captures (under three seconds or ten samples) stay in history without opening a report automatically.
 3. Review **Session analysis** for best lap, valid laps, consistency, input comparison, and insights. Choose throttle, brake, steering, or speed and hover over the graph to inspect values. Green shows the selected reference; blue shows your selected lap.
-4. Open **History** to revisit saved sessions, or **Settings** to control recording, automatic opening, the coaching line, voice, volume, and cue frequency.
+4. Open **History** to revisit saved sessions, or **Settings** to control recording, automatic opening, the timing row and reference selection.
 5. Start driving again: the report hides and the overlay returns. Closing the report also leaves the app running in the tray.
 
-A pause stays within the current capture and does not open a report. A red-flag stoppage also preserves the capture. Reports use the existing automatic visibility controls; a temporary overlay preview or active menu can defer automatic opening until the overlay hides. **Performance report…** and **Coaching & report settings…** are always available from the tray/right-click menu.
+A pause stays within the current capture and does not open a report. A red-flag stoppage also preserves the capture. Reports use the existing automatic visibility controls; a temporary overlay preview or active menu can defer automatic opening until the overlay hides. **Performance report…** and **Report settings…** are always available from the tray/right-click menu.
 
 ![Desktop performance report with explicitly labeled synthetic demo data](docs/images/session-report.png)
 
@@ -253,23 +256,34 @@ A pause stays within the current capture and does not open a report. A red-flag 
 
 ### Timing and analysis
 
+**Valid laps** counts game-reported valid lap completions observed while recording, including laps whose input capture is partial. The report separately lists how many completed laps have full input captures. Best-lap analysis, consistency, and references still require a complete capture. Laps completed before recording began cannot be reconstructed from the game's current-lap telemetry.
+
+ACC's finish-line clock, lap counter, and normalized position can become visible in separate updates. The adapter briefly holds inconsistent boundary metadata so a clock reset is not mistaken for a rewind that deletes recorded inputs.
+
 Automatic session capture samples fresh telemetry at up to **20 Hz**, independently of manual CSV recording. Lap clocks, counters, validity, track position, and available track/car names come from each game's telemetry interface. F1 identifies the formula category rather than an individual car model. Missing data is shown as unavailable.
 
 Only complete, valid, timed laps count toward the best lap and consistency. Joining mid-lap, missing a substantial portion of a lap, or rewinding with a flashback can leave partial captures; their inputs remain reviewable. The final unfinished lap is also partial. The app uses the game's reported last-lap time rather than inventing a time from the desktop clock. Consistency requires at least three eligible laps and is calculated as `100 × (1 − standard deviation / mean lap time)`.
 
 Comparisons align by lap distance when available, otherwise by the supplied lap clock or captured time. Braking insights compare matched brake-onset positions; they describe a difference without claiming it caused a lap-time loss. Pedal overlap and FFB saturation summaries describe the captured signals, not wheelbase torque or an ideal racing line.
 
-### Voice coaching
+Voice engineering, spoken announcements, and the live coaching strip are currently removed. The app does not launch a speech helper.
 
-The coach checks sustained pedal overlap, sustained FFB saturation where available, repeated abrupt brake releases while steering, prolonged coasting, and new valid reference/best laps. It waits for initial data, keeps each message brief, and limits spoken messages to one every **20 seconds** by default, with a longer cooldown for repeated warnings. Visual cues can appear immediately; speech waits for suitable driving conditions. Pause/garage transitions clear queued speech.
+### ACC race engineering
 
-Before speaking, the scheduler requires one second of stable, low-steering, low-braking driving at speed. It considers steering changes, pedal changes, and acceleration estimated from speed samples. A validated reference supplies upcoming braking/steering activity. The available window shrinks at higher current speed and includes a conservative reduction plus a margin around the estimated speech duration. Game track length is used where available; otherwise the estimate uses reference timing and reference/current speed. This is a conservative forecast, not a guarantee of road or traffic conditions.
+New ACC recordings include sector index and last-sector time, fuel and average consumption, estimated fuel range, race position, gaps ahead/behind, nearest-car spatial distance, pit-lane state, remaining mandatory stops, and caution state where exposed. The existing session-best reference remains the default. Older sessions keep their saved inputs and timing; fields that were not recorded remain unavailable. Database columns are upgraded automatically without deleting history.
 
-Messages are prioritized, kept in a bounded queue with one item per category, and expire after about twenty seconds. Braking, steering corrections, caution flags, missing position/reference data, and shortened communication windows can interrupt speech. With no trustworthy reference, automatic voice remains silent while visual coaching and recording continue. The status beside the coaching line explains whether voice is muted, speaking, or waiting for data or a longer window. **Test voice** intentionally bypasses driving restrictions.
+**Sector analysis:** the report compares recorded S1 and S2 splits with the reference. S3 is explicitly derived from the official lap time minus S1 and S2. Sector results are shown in the report. Invalid or interrupted captures are excluded from pace comparisons. Sector comparisons affected by recorded traffic or cautions are suppressed.
 
-Nearby opponents, overtaking, grip, tyre condition, and actual driver stress are not modeled. Complete live driving validation is still required; workload and communication windows are input-based heuristics.
+**Corner-zone analysis:** braking and steering activity in the reference defines corner complexes, including an entry lead-in and a stable exit. The app compares elapsed time between the same entry/exit positions, plus entry, minimum, and exit speeds. Zones are numbered in lap order and show their percentage-of-lap range in the report. They are learned segments, not official turn names; a chicane can be one complex. The displayed time loss is local to the zone, not the accumulated whole-lap delta. Input differences describe measurements without claiming they caused the time loss. Traffic/pit/caution-affected zones are omitted.
 
-Voice uses the installed Windows SAPI voice through a hidden PowerShell helper. No API key, account, cloud service, microphone, or extra Python package is required. Use **Settings → Test voice** to check your Windows audio output. Demo mode shows coaching without automatically speaking. Coaching is based on input patterns, not a trained circuit-specific driving model.
+**Opponent awareness:** game-reported position and gaps appear in ACC reports when available. Zone/sector comparisons exclude recorded close-traffic sections when a car is within 25 metres or a reported gap is under one second. This is proximity awareness, not a directional spotter, opponent pace predictor, or overtaking assistant. Coordinates and timing gaps describe different things and are not substituted for each other.
+
+**Fuel and pit planning:** the report shows estimated laps of fuel and remaining mandatory stops. Fuel range comes from ACC or, when necessary, fuel divided by its reported average consumption. It is an estimate, not a guarantee of reaching the finish. Full pit-stop optimization, undercut/overcut predictions, tyre strategy, and a timed-race fuel-to-finish model are not implemented yet.
+
+The report's **ACC sector & corner analysis** panel contains sector and learned-zone comparison tables. These features require fresh live ACC validation; no game settings or wheelbase configuration are changed.
+
+![ACC sector and learned-zone comparisons using labeled synthetic demo data](docs/images/acc-engineering.png)
+
 
 ### Reference laps and live delta
 
@@ -277,8 +291,8 @@ Complete a clean lap with continuous lap-clock and track-position data to establ
 
 | Mode | Reference |
 | --- | --- |
-| Personal best (default) | Fastest eligible distance reference across saved sessions with the same simulator, track/layout, car identifier, and demo/live status |
-| Session best | Fastest eligible reference within the current or selected session |
+| Personal best | Fastest eligible distance reference across saved sessions with the same simulator, track/layout, car identifier, and demo/live status |
+| Session best (default) | Fastest eligible reference within the current or selected session |
 | Previous valid lap | Most recent eligible completed lap in the session; report comparisons use a lap preceding the selected lap |
 
 References require valid, complete laps, sufficient samples, coverage near both ends of the circuit, monotonic distance/time, and no substantial gaps. An incomplete faster capture cannot replace a trustworthy slower reference. Materially different reported circuit lengths are kept separate. Demo references never mix with real driving. Stored captures from before this feature can qualify if they contain the required data.
@@ -287,11 +301,11 @@ F1 currently identifies the formula category rather than an individual car model
 
 The compact timing row shows lap number, current clock, last lap, and delta. The delta interpolates the reference clock at the same normalized track position: **negative/green means ahead; positive/red means behind**. It is an estimate based on sampled telemetry. Missing metadata, invalid laps, substantial data gaps, and flashbacks suppress the delta instead of fabricating a value. A rewound/interrupted lap remains suppressed until the next lap; a normal pause preserves the comparison. Change reference mode only when you intend to change the baseline.
 
-The timing row and coaching line have independent visibility toggles in Settings. Existing overlay controls and graph layout remain available.
+The timing row has a visibility toggle in Settings. Existing overlay controls and graph layout remain available.
 
 ### Local history and privacy
 
-Session inputs and reports are saved locally in **`sessions/telemetry.sqlite3`**. Voice-helper errors are logged in **`sessions/voice.log`**. No telemetry is uploaded. Session history grows as you drive; there is no automatic deletion policy. To clear it, quit the app and remove the `sessions/` folder. This does not delete manual CSV files or your overlay preferences. Both `sessions/` and personal `settings.json` are excluded from Git.
+Session inputs and reports are saved locally in **`sessions/telemetry.sqlite3`**. No telemetry is uploaded. Session history grows as you drive; there is no automatic deletion policy. To clear it, quit the app and remove the `sessions/` folder. This does not delete manual CSV files or your overlay preferences. Both `sessions/` and personal `settings.json` are excluded from Git.
 
 If the session folder cannot be written, the app keeps a temporary in-memory history and displays the limitation in report Settings. Keep the application folder writable for persistent reports. A single-instance lock prevents a second launcher from opening another capture process.
 
@@ -328,6 +342,16 @@ The window title changes with the selected game, so you may need to reselect it 
 
 ## Troubleshooting
 
+### FPS and performance checks
+
+The live window redraws at up to **30 FPS**, independently of telemetry polling and automatic recording. Flat graph segments are coalesced without averaging away brief input spikes. Window ordering is checked before requesting a topmost restore, and unchanged session metadata is not written to SQLite on every poll.
+
+If game FPS drops, compare the **same ACC scene/session** in three states: overlay visible; overlay hidden using **Ctrl+Alt+H** (recording continues); and the telemetry app fully quit. Restore the display with the same shortcut. Hiding can be persisted across launches; the tray menu and temporary preview remain available.
+
+If hiding restores FPS, window composition/presentation is implicated; if only quitting helps, collection/storage or another app interaction needs further profiling. Neither result alone identifies a specific driver or Windows bug. Transparent desktop overlays can change how Windows presents a game; see [Microsoft's fullscreen/overlay explanation](https://devblogs.microsoft.com/directx/demystifying-full-screen-optimizations/). Do not assume a CPU benchmark measures game FPS, GPU overhead, or desktop-compositor overhead.
+
+Developers can run `python -m tools.profile_overlay --frames 1200 --paint-hz 30 --output artifacts/profile` for a repeatable synthetic CPU/render check. It uses temporary settings/history, does not alter game settings, and does not measure simulator FPS. Reports are written under `artifacts/`.
+
 | Symptom | What to check |
 | --- | --- |
 | No overlay before driving | Expected with **Only show while driving** enabled. Check the tray icon and double-click it for a temporary preview. |
@@ -345,7 +369,6 @@ The window title changes with the selected game, so you may need to reselect it 
 | Steering angle looks wrong | Check the range and its source in the right-click menu. Keep Pit House running, or set the correct per-game fallback. Match the game's calibration and check steering inversion. |
 | MOZA range shows **game fallback** | Confirm Pit House and the wheelbase are connected. The local read interface must be available; software versions may differ. |
 | FFB shows **N/A** | Expected for F1 25 and AMS2 with these telemetry interfaces. |
-| No spoken coaching | Use report **Settings → Test voice**, check volume and Windows audio output, and complete a clean distance reference. Automatic speech requires a qualifying cue, stable driving, enough room before reference braking/steering, and an elapsed cooldown. The overlay displays the waiting status. Check `sessions/voice.log` for voice-helper errors. |
 | Live delta shows **—** | Check automatic capture is enabled and a valid reference exists for the selected mode. Invalid, rewound, interrupted, or position-less laps suppress the delta. |
 | Report shows unavailable timing or partial laps | Complete clean laps with uninterrupted telemetry. Missing game fields, joining mid-lap, and flashbacks can limit analysis; input traces remain available. |
 | Preferences need resetting | Close the overlay and delete `settings.json`. Defaults are used on the next launch. |
@@ -371,10 +394,8 @@ steering.py         MOZA range synchronization and fallback selection
 raceflags.py        Flag normalization and brief session-transition notices
 analysis.py         Session capture, SQLite history, and measured lap analysis
 reports.py          Desktop report, history, settings, and interactive lap graphs
-coaching.py         Rate-limited input-pattern coaching
+acc_engineering.py  ACC sector/zone report analysis and recorded race context
 references.py       Validated saved references, live deltas, and window estimates
-engineer.py         Driving workload heuristics and queued speech scheduling
-speech.py           Hidden offline Windows SAPI voice helper
 storage.py          Preferences and CSV recording
 windows.py          Native hotkeys, click-through, and window ordering
 start.vbs           Console-free launcher
@@ -405,7 +426,7 @@ $env:QT_QPA_PLATFORM = 'windows'
 Remove-Item Env:QT_QPA_PLATFORM
 ```
 
-Coverage includes binary decoding, malformed input handling, source switching, saved preferences, CSV output, local UDP exchange, port conflicts, native LMU lock synchronization, MOZA range changes and expiry, lap validity/partial captures, flashbacks, garage/report transitions, saved history, coaching cooldowns, reference isolation and persistence, delta interpolation and suppression, queued lap boundaries, communication-window predictions, workload gating, speech interruption, and hidden voice-helper commands. Speech checks render into memory without playing sound and require access to installed Windows voices. Tests use synthetic telemetry and do not require a game or wheelbase.
+Coverage includes binary decoding, source switching, saved preferences, CSV output, UDP exchange, native LMU synchronization, MOZA range changes, lap recording, reference isolation, live deltas, report lifecycle, ACC sector/zone comparisons, and database migration. Tests use synthetic telemetry and do not require a game or wheelbase.
 
 Regenerate the labeled demo screenshots with `python -m tools.preview_report`. This uses temporary preferences and history and does not change your saved overlay position.
 
@@ -431,4 +452,3 @@ The proprietary SDK headers are not bundled with this repository. The utility re
 - [MOZA Pit House user manual](https://support.mozaracing.com/en/support/solutions/articles/70000625635-moza-pit-house-user-manual).
 - [AZOM Pit House UDP protocol documentation](https://github.com/giantorth/AZOM/blob/main/docs/protocol/pithouse-udp/README.md).
 - [Microsoft's explanation of fullscreen presentation and overlays](https://devblogs.microsoft.com/directx/demystifying-full-screen-optimizations/).
-- [Microsoft SAPI speech flags](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ee125223(v=vs.85)).

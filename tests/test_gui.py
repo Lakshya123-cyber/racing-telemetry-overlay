@@ -13,12 +13,48 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from app import Overlay, WIDTH, HEIGHT
+from app import Overlay, WIDTH, HEIGHT, trace_path
 from telemetry import Sample
 from autodetect import Detection
 
 
 class OverlayTests(unittest.TestCase):
+    def test_graph_coalesces_flat_inputs_without_losing_spikes_or_gaps(self):
+        history = [Sample(index / 20, index, 1 if index == 4 else 0, 0, 0, None, 0) for index in range(10)]
+        path = trace_path(history, "throttle", .5, 3)
+        self.assertLess(path.elementCount(), len(history))
+        self.assertEqual(min(path.elementAt(index).y for index in range(path.elementCount())), 25)
+        flat = trace_path([Sample(index / 20, index, .5, 0, 0, None, 0) for index in range(10)], "throttle", .5, 3)
+        self.assertEqual(flat.elementCount(), 2)
+        gap = trace_path([history[0], history[1], Sample(1, 20, 1, 0, 0, None, 0)], "throttle", 1, 3)
+        self.assertEqual(sum(gap.elementAt(index).isMoveTo() for index in range(gap.elementCount())), 2)
+
+    def test_render_requests_are_capped_without_reducing_telemetry_polling(self):
+        self.window.reader.start = 100
+        with patch.object(self.window, "update") as redraw, patch.object(self.window.reader, "poll", wraps=self.window.reader.poll) as poll:
+            for index in range(63):
+                with patch("app.time.monotonic", return_value=100 + index * .016):
+                    self.window.tick()
+            self.assertEqual(poll.call_count, 63)
+            self.assertLessEqual(redraw.call_count, 31)
+            self.assertGreaterEqual(redraw.call_count, 28)
+
+    def test_hide_hotkey_preserves_automatic_recording(self):
+        self.window.tick()
+        sid = self.window.capture.active
+        before = len(self.window.session_store.points(sid))
+        self.window.toggle_overlay()
+        self.assertFalse(self.window.isVisible())
+        origin = time.monotonic()
+        for index in range(20):
+            with patch("app.time.monotonic", return_value=origin + index / 20):
+                self.window.tick()
+        self.assertEqual(self.window.capture.active, sid)
+        self.assertGreater(len(self.window.session_store.points(sid)), before)
+        self.assertFalse(self.window.isVisible())
+        self.window.toggle_overlay()
+        self.assertTrue(self.window.isVisible())
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])

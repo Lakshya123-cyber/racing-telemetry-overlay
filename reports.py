@@ -7,12 +7,14 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPalette
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout,
                                QHeaderView, QLabel, QMainWindow, QPushButton, QScrollArea,
-                               QSlider, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem,
+                               QTabWidget, QTableWidget, QTableWidgetItem,
                                QToolTip, QVBoxLayout, QWidget)
 
 from analysis import comparison_insight, lap_text
 from games import GAME_NAMES
 from references import REFERENCE_MODES, load_reference
+from acc_engineering import lap_analysis, context_text
+from telemetry import SessionInfo
 
 GREEN, BLUE = QColor("#35df8b"), QColor("#72a2ff")
 STYLE = """
@@ -187,7 +189,6 @@ class LapPlot(QWidget):
 
 class ReportWindow(QMainWindow):
     setting_changed = Signal(str, object)
-    test_voice = Signal()
 
     def __init__(self, store, settings):
         super().__init__()
@@ -195,8 +196,8 @@ class ReportWindow(QMainWindow):
         self.selected_id = None
         self.report_data = None
         self.setWindowTitle("Racing Telemetry — Performance report")
-        self.resize(1060, 850)
-        self.setMinimumSize(820, 620)
+        self.resize(860, 650)
+        self.setMinimumSize(700, 500)
         self.setStyleSheet(STYLE)
         palette = self.palette()
         palette.setColor(QPalette.ColorRole.Window, QColor("#10151c"))
@@ -236,7 +237,7 @@ class ReportWindow(QMainWindow):
         layout.addWidget(self.overview_label)
         frame, content = card()
         content.addWidget(text("One app, two modes", 18, True))
-        content.addWidget(text("During driving: compact telemetry and brief coaching. After driving: lap comparison, measured insights, and session history."))
+        content.addWidget(text("During driving: compact telemetry and live lap timing. After driving: lap comparison, measured insights, and session history."))
         self.latest_button = QPushButton("Open latest session report")
         self.latest_button.clicked.connect(self.open_latest)
         content.addWidget(self.latest_button)
@@ -304,6 +305,19 @@ class ReportWindow(QMainWindow):
         self.comparison_label = text("", muted=True)
         content.addWidget(self.comparison_label)
         layout.addWidget(frame)
+        self.acc_frame, acc_content = card()
+        acc_content.addWidget(text("ACC sector & corner analysis", 18, True))
+        self.acc_context = text("", muted=True)
+        acc_content.addWidget(self.acc_context)
+        self.sector_table = table(["Sector", "Selected", "Reference", "Delta"])
+        self.sector_table.setMaximumHeight(145)
+        acc_content.addWidget(self.sector_table)
+        self.corner_table = table(["Learned zone", "Time Δ", "Entry Δ km/h", "Minimum Δ km/h", "Exit Δ km/h"])
+        self.corner_table.setMaximumHeight(220)
+        acc_content.addWidget(self.corner_table)
+        self.acc_quality = text("", muted=True)
+        acc_content.addWidget(self.acc_quality)
+        layout.addWidget(self.acc_frame)
         frame, content = card()
         content.addWidget(text("Driving insights", 18, True))
         self.insights = text("Complete a session to generate measured insights.")
@@ -335,13 +349,11 @@ class ReportWindow(QMainWindow):
         page = QWidget()
         page.setObjectName("reportPage")
         layout = QVBoxLayout(page)
-        layout.addWidget(text("Coaching & reports", 23, True))
+        layout.addWidget(text("Telemetry & reports", 23, True))
         self.controls = {}
         for key, title in (("auto_capture", "Automatically capture driving sessions"),
                            ("auto_report", "Open the performance report after driving"),
-                           ("coaching", "Show the compact coaching line in the overlay"),
-                           ("performance", "Show lap timing and live delta beneath the graphs"),
-                           ("voice_coaching", "Speak brief coaching cues")):
+                           ("performance", "Show lap timing and live delta beneath the graphs")):
             checkbox = QCheckBox(title)
             checkbox.setChecked(self.settings[key])
             checkbox.toggled.connect(lambda value, k=key: self.setting_changed.emit(k, value))
@@ -357,32 +369,8 @@ class ReportWindow(QMainWindow):
         self.controls["reference_mode"] = reference
         row.addWidget(reference, 1)
         layout.addLayout(row)
-        row = QHBoxLayout()
-        row.addWidget(text("Voice volume"))
-        volume = QSlider(Qt.Orientation.Horizontal)
-        volume.setRange(0, 100)
-        volume.setValue(self.settings["voice_volume"])
-        volume.valueChanged.connect(lambda value: self.setting_changed.emit("voice_volume", value))
-        self.controls["voice_volume"] = volume
-        row.addWidget(volume, 1)
-        test = QPushButton("Test voice")
-        test.clicked.connect(self.test_voice.emit)
-        row.addWidget(test)
-        layout.addLayout(row)
-        row = QHBoxLayout()
-        row.addWidget(text("Minimum time between spoken cues"))
-        interval = QSpinBox()
-        interval.setRange(10, 120)
-        interval.setSuffix(" seconds")
-        interval.setValue(self.settings["coach_interval"])
-        interval.valueChanged.connect(lambda value: self.setting_changed.emit("coach_interval", value))
-        self.controls["coach_interval"] = interval
-        row.addWidget(interval)
-        row.addStretch()
-        layout.addLayout(row)
-        layout.addWidget(text("Voice waits for stable driving and a sufficiently long window before reference braking or steering activity. With insufficient reference data it stays silent. These are conservative input-based estimates; nearby traffic and grip changes are not detected. Voice uses the installed Windows voice and works offline.", muted=True))
-        self.voice_status = text("", muted=True)
-        layout.addWidget(self.voice_status)
+        self.analysis_status = text("", muted=True)
+        layout.addWidget(self.analysis_status)
         layout.addStretch()
         self.tabs.addTab(page, "Settings")
 
@@ -437,12 +425,13 @@ class ReportWindow(QMainWindow):
         self.session_label.setText(("DEMO · " if report["demo"] else "") + " · ".join(p.replace("_", " ") for p in metadata))
         best = report["best_lap"]
         self.metrics["best"].setText(lap_text(best["lap_time"]) if best else "—")
-        self.metrics["valid"].setText(f"{report['valid_laps']} / {report['complete_laps']}" if report["complete_laps"] else "—")
+        self.metrics["valid"].setText(f"{report['game_valid_laps']} / {report['completed_laps']}" if report["completed_laps"] else "—")
+        self.metrics["valid"].setToolTip("Game-reported validity for lap completions observed while recording. Partial input captures can still be valid laps; only complete captures qualify for pace analysis.")
         self.metrics["consistency"].setText(f"{report['consistency']:.1f}%" if report["consistency"] is not None else "—")
         self.metrics["consistency"].setToolTip("100 × (1 − standard deviation / mean lap time), from at least three complete, valid, timed laps.")
         self.insights.setText("\n\n".join(report["insights"]))
         duration = int(report["active_seconds"])
-        self.quality.setText(f"Driving time {duration // 60}:{duration % 60:02} · {report['sample_count']:,} captured samples · {report['reason'] or 'In progress'}")
+        self.quality.setText(f"Driving time {duration // 60}:{duration % 60:02} · {report['sample_count']:,} captured samples · {report['complete_laps']} / {report['completed_laps']} completed laps have full input captures · {report['reason'] or 'In progress'}")
         self.lap_selector.blockSignals(True)
         self.lap_selector.clear()
         for lap in report["laps"]:
@@ -470,6 +459,7 @@ class ReportWindow(QMainWindow):
         if not self.report_data:
             return
         report = self.report_data
+        self.acc_frame.setVisible(report["game"] == "acc")
         number = self.lap_selector.currentData()
         selected = self.store.points(report["id"], number) if number is not None else self.store.points(report["id"])
         best = report["best_lap"]
@@ -484,6 +474,26 @@ class ReportWindow(QMainWindow):
             reference = []
         self.plot.set_data(reference, selected, self.channel.currentData() or "throttle", force_time=number is None)
         selected_lap = next((lap for lap in report["laps"] if lap["number"] == number), None)
+        if report["game"] == "acc":
+            context = selected[-1] if selected else None
+            names = ("fuel", "fuel_laps", "fuel_per_lap", "race_position", "gap_ahead", "gap_behind", "nearest_car", "mandatory_pits")
+            self.acc_context.setText(context_text(SessionInfo(**{name: context.get(name) for name in names})) if context else "Race context unavailable")
+            detail = lap_analysis(saved, selected_lap, selected) if saved and selected_lap else None
+            self.sector_table.setRowCount(3 if detail else 0)
+            self.corner_table.setRowCount(len(detail["zones"]) if detail else 0)
+            if detail:
+                for row, sector in enumerate(detail["sectors"]):
+                    values = [f"S{sector['sector']}", f"{sector['time']:.3f}s" if sector["time"] else "—",
+                              f"{sector['reference']:.3f}s" if sector["reference"] else "—",
+                              f"{sector['delta']:+.3f}s" if sector["delta"] is not None else "—"]
+                    for column, value in enumerate(values):
+                        self.sector_table.setItem(row, column, QTableWidgetItem(value))
+                for row, zone in enumerate(detail["zones"]):
+                    values = [f"{zone['zone']} ({zone['start'] * 100:.0f}–{zone['end'] * 100:.0f}%)", f"{zone['delta']:+.3f}s", f"{zone['entry_difference']:+.1f}" if zone["entry_difference"] is not None else "—",
+                              f"{zone['minimum_speed'] - zone['reference_minimum']:+.1f}", f"{zone['exit_difference']:+.1f}" if zone["exit_difference"] is not None else "—"]
+                    for column, value in enumerate(values):
+                        self.corner_table.setItem(row, column, QTableWidgetItem(value))
+            self.acc_quality.setText("Positive time Δ means lost time; positive speed Δ means faster. Zones are learned complexes, not official turns. Traffic/pit-affected zones are omitted. S1/S2 use game splits; S3 is lap minus S1/S2. Missing older fields remain unavailable." if detail else "Complete valid input captures and a reference are needed for zone comparisons. Sector data is available only in new ACC recordings.")
         same_reference = (saved.session_id == report["id"] and saved.number == number) if saved else best and number == best["number"]
         if reference and selected_lap and not same_reference and selected_lap["full"] and selected_lap["complete"] and selected_lap["valid"] == 1:
             self.comparison_label.setText(comparison_insight(reference, selected, report["track_length"]))

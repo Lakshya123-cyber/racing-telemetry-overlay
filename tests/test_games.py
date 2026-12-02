@@ -58,6 +58,15 @@ def f1_packet(frame=1, player=4, session=123, session_time=None, kind=6, fmt=202
 
 
 class AdapterTests(unittest.TestCase):
+    def test_lmu_realtime_with_unpopulated_ui_location_is_live(self):
+        reader = LMUReader()
+        sample = reader.parse(lmu_frame(location=0, realtime=True), 10)[1]
+        self.assertIsNotNone(sample)
+        self.assertEqual(reader.status, "LIVE")
+        self.assertEqual(sample.speed, 180)
+        for options in ({"location": 0, "realtime": False}, {"location": 2}, {"location": 1}, {"location": 0, "phase": 9}):
+            self.assertIsNone(reader.parse(lmu_frame(**options), 11)[1])
+
     def test_ams_session_metadata_and_garage(self):
         data = bytearray(ams_frame())
         struct.pack_into("<fI", data, 28 + 80, 1500, 0)

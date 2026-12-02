@@ -1,5 +1,5 @@
-"""Validated saved references, distance-aligned deltas, and communication windows."""
-from bisect import bisect_left, bisect_right
+"""Validated saved reference laps and distance-aligned live deltas."""
+from bisect import bisect_right
 from dataclasses import dataclass
 import math
 
@@ -19,9 +19,6 @@ class ReferenceLap:
     distances: list
     clocks: list
 
-    def __post_init__(self):
-        self.hazards = [index for index, point in enumerate(self.points)
-                        if point["brake"] > .05 or abs(point["steering"]) > .12 or point["throttle"] < .5]
 
     @classmethod
     def build(cls, lap, points):
@@ -59,27 +56,6 @@ class ReferenceLap:
             left_d, left_t, right_d, right_t = self.distances[index - 1], self.clocks[index - 1], self.distances[index], self.clocks[index]
         return left_t if right_d == left_d else left_t + (distance - left_d) * (right_t - left_t) / (right_d - left_d)
 
-    def communication_window(self, distance, speed):
-        """Conservative estimate, shortened at higher speeds; never a track guarantee."""
-        clock = self.time_at(distance)
-        if clock is None or not math.isfinite(speed) or speed < 60:
-            return None
-        index = min(bisect_left(self.distances, distance), len(self.points) - 1)
-        current = self.points[index]
-        if current["brake"] > .05 or abs(current["steering"]) > .12 or current["throttle"] < .5:
-            return 0
-        if not self.hazards:
-            return None
-        hazard = bisect_left(self.hazards, index)
-        wraps = int(hazard == len(self.hazards))
-        point = self.points[self.hazards[hazard % len(self.hazards)]]
-        seconds = point["lap_time"] + wraps * self.lap_time - clock
-        distance_left = point["distance"] + wraps - distance
-        factor = min(1, max(0, current["speed"]) / speed)
-        seconds *= factor
-        if self.track_length:
-            seconds = min(seconds, distance_left * self.track_length / (speed / 3.6))
-        return max(0, seconds * .7)
 
 
 def load_reference(store, sid, mode="personal_best", before_lap=None):
@@ -98,7 +74,7 @@ def load_reference(store, sid, mode="personal_best", before_lap=None):
 
 
 class LivePerformance:
-    def __init__(self, store, mode="personal_best"):
+    def __init__(self, store, mode="session_best"):
         self.store, self.mode = store, mode
         self.reset()
 

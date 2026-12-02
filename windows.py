@@ -22,6 +22,12 @@ class OverlayStack(QObject):
             self.api.SetWindowPos.argtypes = [W.HWND, W.HWND, C.c_int, C.c_int,
                                               C.c_int, C.c_int, W.UINT]
             self.api.SetWindowPos.restype = W.BOOL
+            self.api.GetForegroundWindow.restype = W.HWND
+            self.api.GetWindow.argtypes = [W.HWND, W.UINT]
+            self.api.GetWindow.restype = W.HWND
+            self.get_style = self.api.GetWindowLongPtrW if C.sizeof(C.c_void_p) == 8 else self.api.GetWindowLongW
+            self.get_style.argtypes = [W.HWND, C.c_int]
+            self.get_style.restype = C.c_ssize_t
         self.timer = QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self.refresh)
@@ -32,9 +38,21 @@ class OverlayStack(QObject):
         if (self.api is None or not self.window.isVisible() or self.window.isMinimized()
                 or QApplication.activePopupWidget() or QApplication.activeModalWidget()):
             return
+        hwnd = int(self.window.winId())
+        if self.get_style(hwnd, -20) & 8:  # WS_EX_TOPMOST
+            foreground = self.api.GetForegroundWindow()
+            if not foreground or foreground == hwnd:
+                return
+            above = self.api.GetWindow(foreground, 3)  # GW_HWNDPREV
+            for _ in range(128):
+                if not above:
+                    break
+                if above == hwnd:
+                    return  # Already above the game; avoid unnecessary restacking.
+                above = self.api.GetWindow(above, 3)
         # HWND_TOPMOST; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE |
         # SWP_NOOWNERZORDER. In particular, never call SetForegroundWindow.
-        self.api.SetWindowPos(int(self.window.winId()), W.HWND(-1),
+        self.api.SetWindowPos(hwnd, W.HWND(-1),
                               0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200)
 
     def close(self):

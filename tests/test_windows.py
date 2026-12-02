@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -17,6 +18,18 @@ from telemetry import Sample
 
 @unittest.skipUnless(sys.platform == "win32", "Windows native API")
 class WindowsIntegrationTests(unittest.TestCase):
+    def test_stack_does_not_reorder_an_already_topmost_foreground_overlay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            window = Overlay(demo=True, settings_path=Path(directory) / "settings.json")
+            try:
+                window.show()
+                self.app.processEvents()
+                stack = window.window_stack
+                with patch.object(stack.api, "GetForegroundWindow", return_value=int(window.winId())), patch.object(stack.api, "SetWindowPos") as reorder:
+                    stack.refresh()
+                    reorder.assert_not_called()
+            finally:
+                window.close()
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])

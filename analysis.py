@@ -10,6 +10,13 @@ import uuid
 
 from telemetry import Sample, SessionInfo
 
+ACC_POINT_COLUMNS = {"sector": "INTEGER", "sector_last": "REAL", "fuel": "REAL",
+    "fuel_per_lap": "REAL", "fuel_laps": "REAL", "session_type": "INTEGER",
+    "race_position": "INTEGER", "in_pit": "INTEGER", "nearest_car": "REAL",
+    "gap_ahead": "REAL", "gap_behind": "REAL", "mandatory_pits": "INTEGER", "caution": "INTEGER"}
+POINT_INSERT = ("INSERT INTO points(session_id,lap,elapsed,lap_time,distance,throttle,brake,steering,speed,ffb,"
+    + ",".join(ACC_POINT_COLUMNS) + ") VALUES(" + ",".join("?" for _ in range(10 + len(ACC_POINT_COLUMNS))) + ")")
+
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -48,6 +55,11 @@ class SessionStore:
             CREATE INDEX IF NOT EXISTS session_identity ON sessions(game,demo,track,car);
             PRAGMA user_version=1;
         """)
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(points)")}
+        for name, kind in ACC_POINT_COLUMNS.items():
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE points ADD COLUMN {name} {kind}")
+        self.db.execute("PRAGMA user_version=2")
         self.db.execute("UPDATE sessions SET complete=1, ended=?, reason='Application interrupted' WHERE complete=0",
                         (utc_now(),))
         self.db.commit()
@@ -67,9 +79,10 @@ class SessionStore:
 
     def add_point(self, sid, sample, elapsed):
         info = sample.session or SessionInfo()
-        self.db.execute("INSERT INTO points(session_id,lap,elapsed,lap_time,distance,throttle,brake,steering,speed,ffb) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        self.db.execute(POINT_INSERT,
                         (sid, info.lap, elapsed, info.lap_time, info.distance, sample.throttle,
-                         sample.brake, sample.steering, sample.speed, sample.ffb))
+                         sample.brake, sample.steering, sample.speed, sample.ffb,
+                         *(getattr(info, name) for name in ACC_POINT_COLUMNS)))
 
     def save_lap(self, sid, number, lap_time, valid, full, complete):
         self.db.execute("INSERT OR REPLACE INTO laps VALUES(?,?,?,?,?,?)",
@@ -120,6 +133,10 @@ class SessionStore:
         timed = [lap for lap in valid if lap["lap_time"] is not None and lap["lap_time"] > 0]
         report["complete_laps"] = len(complete)
         report["valid_laps"] = len(valid)
+        # Game validity and completeness of our input capture are separate facts.
+        observed = [lap for lap in report["laps"] if lap["complete"]]
+        report["completed_laps"] = len(observed)
+        report["game_valid_laps"] = sum(lap["valid"] == 1 for lap in observed)
         report["best_lap"] = min(timed, key=lambda lap: lap["lap_time"]) if timed else None
         times = [lap["lap_time"] for lap in timed]
         report["consistency"] = max(0, 100 * (1 - statistics.pstdev(times) / statistics.mean(times))) if len(times) >= 3 else None
@@ -150,6 +167,7 @@ class SessionCapture:
 
     def _begin(self, sample):
         self.info = sample.session or SessionInfo()
+        self.saved_metadata = {key: getattr(self.info, key) for key in ("track", "car", "track_length")}
         self.active = self.store.create(sample.game, sample.status == "DEMO", self.info)
         self.game = sample.game
         self.started = self.last_sample = sample.timestamp
@@ -202,8 +220,11 @@ class SessionCapture:
                 self.valid = info.lap_valid
             self.last_lap_clock = info.lap_time
         self.info = info
-        metadata = {k: getattr(info, k) for k in ("track", "car", "track_length") if getattr(info, k) is not None}
-        self.store.update(self.active, **metadata)
+        metadata = {key: getattr(info, key) for key in ("track", "car", "track_length")
+                    if getattr(info, key) is not None and getattr(info, key) != self.saved_metadata.get(key)}
+        if metadata:
+            self.store.update(self.active, **metadata)
+            self.saved_metadata.update(metadata)
 
     def observe(self, status, sample, info, now, flag=None):
         self.lap_event = None

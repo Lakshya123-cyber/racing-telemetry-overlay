@@ -8,10 +8,9 @@ from dataclasses import replace
 import tempfile
 import time
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QScrollArea
 from app import Overlay
 from analysis import SessionCapture, SessionStore
-from coaching import Cue
 from reports import ReportWindow
 from references import LivePerformance
 from telemetry import Sample, SessionInfo
@@ -28,7 +27,6 @@ def main():
             sample = overlay.reader.poll(now - 8 + index * .016)
             overlay.history.append(sample)
             overlay.sample = sample
-        overlay.coach.cue = Cue("Brake release was abrupt. Try a smoother release.", "release", now + 60)
         overlay.show()
         application.processEvents()
         target = Path(__file__).resolve().parents[1] / "docs" / "images"
@@ -46,8 +44,12 @@ def main():
                 throttle = min(1, max(0, (phase - .28) / .15)) if phase > .1 else 1
                 info = SessionInfo(lap=lap, lap_time=clock, last_lap_time=durations[lap - 2] if lap > 1 else None,
                                    lap_valid=True, distance=distance, track="Laguna Seca (synthetic demo)",
-                                   car="Porsche 992 GT3 R", track_length=3602)
-                sample = Sample(now, index, throttle, brake, 0, .35, .1, 150, "DEMO", "acc", info)
+                                   car="Porsche 992 GT3 R", track_length=3602,
+                                   sector=1 if distance < 1 / 3 else 2 if distance < 2 / 3 else 3,
+                                   sector_last=duration / 3 if distance >= 1 / 3 else None,
+                                   fuel=30 - clock / duration * 2.5, fuel_per_lap=2.5,
+                                   race_position=5, gap_ahead=1.3, gap_behind=2.1, mandatory_pits=1)
+                sample = Sample(now, index, throttle, brake, 0, .35, .1, 180 - brake * 90 + throttle * 20, "DEMO", "acc", info)
                 capture.observe("DEMO", sample, None, now)
                 now += .05
         info = SessionInfo(lap=4, lap_time=0, last_lap_time=durations[-1], lap_valid=True, distance=0)
@@ -57,7 +59,6 @@ def main():
         overlay.performance.update(replace(overlay.sample, session=SessionInfo(
             lap=4, lap_time=21.5, last_lap_time=86.8, lap_valid=True, distance=.25,
             track="Laguna Seca (synthetic demo)", car="Porsche 992 GT3 R", track_length=3602)), capture.latest)
-        overlay.engineer.status = "Voice muted (demo)"
         overlay.grab().save(str(target / "overlay-preview.png"))
         report = ReportWindow(store, overlay.settings)
         report.resize(1060, 980)
@@ -65,6 +66,10 @@ def main():
         report.lap_selector.setCurrentIndex(1)
         application.processEvents()
         report.grab().save(str(target / "session-report.png"))
+        scroll = report.findChild(QScrollArea)
+        scroll.verticalScrollBar().setValue(report.acc_frame.y())
+        application.processEvents()
+        report.grab().save(str(target / "acc-engineering.png"))
         report.hide()
         overlay.close()
         store.close()

@@ -131,14 +131,3 @@ class ReferenceTests(unittest.TestCase):
                 self.assertEqual(load_reference(store, second).session_id, first)
             finally:
                 store.close()
-
-    def test_prediction_shortens_with_speed_and_stops_before_braking(self):
-        sid = reference_session(self.store)
-        reference = load_reference(self.store, sid)
-        normal = reference.communication_window(.1, 180)
-        fast = reference.communication_window(.1, 270)
-        self.assertGreater(normal, fast)
-        self.assertGreater(normal, 10)
-        self.assertLess(reference.communication_window(.59, 180), 1)
-        self.assertEqual(reference.communication_window(.65, 180), 0)
-        self.assertIsNone(reference.communication_window(None, 180))

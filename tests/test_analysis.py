@@ -4,7 +4,6 @@ import tempfile
 import unittest
 
 from analysis import SessionStore, SessionCapture, comparison_insight
-from coaching import LiveCoach
 from storage import load_settings
 from telemetry import Sample, SessionInfo
 
@@ -32,6 +31,19 @@ def captured_laps(store):
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_unchanged_metadata_does_not_issue_per_frame_database_updates(self):
+        from dataclasses import replace
+        queries = []
+        self.store.db.set_trace_callback(queries.append)
+        for index in range(30):
+            sample = driving(10 + index / 20, clock=index / 20)
+            self.capture.observe("LIVE", sample, None, sample.timestamp)
+        self.assertFalse(any(query.startswith("UPDATE sessions SET track") for query in queries))
+        sample = driving(11.5, clock=1.5)
+        sample = replace(sample, session=replace(sample.session, track_length=5000))
+        self.capture.observe("LIVE", sample, None, sample.timestamp)
+        self.assertEqual(sum(query.startswith("UPDATE sessions SET track_length=") for query in queries), 1)
+
     def setUp(self):
         self.store = SessionStore(":memory:")
         self.capture = SessionCapture(self.store)
@@ -58,6 +70,8 @@ class AnalysisTests(unittest.TestCase):
         report = self.store.report(self.capture.latest)
         self.assertEqual(report["complete_laps"], 1)
         self.assertEqual(report["valid_laps"], 0)
+        self.assertEqual(report["completed_laps"], 2)
+        self.assertEqual(report["game_valid_laps"], 1)
         self.assertIsNone(report["best_lap"])
         self.assertIsNone(report["consistency"])
 
@@ -146,37 +160,11 @@ class AnalysisTests(unittest.TestCase):
     def test_analysis_preferences_validate_and_roundtrip(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
-            path.write_text(json.dumps({"auto_report": False, "coaching": False,
-                                        "voice_volume": 101, "coach_interval": 0, "auto_capture": "no"}))
+            path.write_text(json.dumps({"auto_report": False, "performance": False,
+                                        "voice_coaching": True, "voice_volume": 100, "auto_capture": "no"}))
             settings = load_settings(path)
             self.assertFalse(settings["auto_report"])
-            self.assertFalse(settings["coaching"])
+            self.assertFalse(settings["performance"])
             self.assertTrue(settings["auto_capture"])
-            self.assertEqual(settings["voice_volume"], 45)
-            self.assertEqual(settings["coach_interval"], 20)
-
-
-class CoachTests(unittest.TestCase):
-    def test_cues_are_rate_limited_and_pause_cancels_visible_advice(self):
-        coach = LiveCoach(20)
-        cues = []
-        from dataclasses import replace
-        for index in range(1400):
-            sample = replace(driving(index / 20), throttle=.5, brake=.5)
-            cue = coach.process(sample)
-            if cue:
-                cues.append((sample.timestamp, cue))
-        self.assertEqual([cue.category for _, cue in cues], ["overlap", "overlap"])
-        self.assertGreaterEqual(cues[1][0] - cues[0][0], 60)
-        coach.pause()
-        self.assertIsNone(coach.cue)
-        self.assertEqual(len(coach.history), 0)
-
-    def test_unavailable_ffb_and_clean_inputs_do_not_produce_warnings(self):
-        from dataclasses import replace
-        coach = LiveCoach()
-        for index in range(400):
-            self.assertIsNone(coach.process(replace(driving(index / 20), ffb=None)))
-        cue = coach.process(driving(20), {"full": True, "valid": True, "time": 86.392})
-        self.assertEqual(cue.category, "lap")
-        self.assertIn("1:26.392", cue.text)
+            self.assertNotIn("voice_coaching", settings)
+            self.assertNotIn("voice_volume", settings)
